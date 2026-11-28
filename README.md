@@ -143,7 +143,7 @@ prompts pushed the 46K conversation out of memory before it came back, and its r
 Sub-agents that start together with one system prompt share it the same way. The first agent prefills it, and the
 others wait for its pages instead of prefilling their own copy.
 
-![Sub-agents sharing one system prompt. 14 agents with the same 12K-token system prompt all reply in 16.9 s with shared pages and 81.3 s without, and the server prefills 12K tokens instead of 165K](docs/images/A-flash-swarm-v49.jpg)
+![Sub-agents sharing one system prompt. 14 agents with the same 12K-token system prompt all reply in 16.9 s with shared pages and 81.3 s without, and the server prefills 12K tokens instead of 165K](docs/images/A-flash-swarm-v50.jpg)
 
 <details>
 <summary>Exact numbers</summary>
