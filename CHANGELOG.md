@@ -5,6 +5,15 @@ Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:
 
 ## Unreleased
 
+**2026-11-28: kept prompt states share the page pool (`0018`).** Flash Next kept each prompt state as a whole copy, so
+sub-agents that started together with one system prompt each prefilled it. With `TF_FLASHNEXT_KV_PAGES` set,
+`TF_KV_SHARE=12` (the new default) keeps a state's rows on the pool's pages. Requests with the same prompt start share
+them, the first prefills it while the others wait for its pages, and a resume copies only the 110 MiB recurrent state.
+The disk tier writes and reads these states too. 14 agents with one 11.8K-token system prompt (`tools/swarm_bench.py`)
+took 16.9 s instead of 81.3 and prefilled 12,397 tokens instead of 165,289, and a 182K conversation's next turn takes
+0.22 s. Both settings give the same 27 replies, and `exact.py`, `toolcheck.py` and `disk_check.py` pass.
+`TF_FLASHNEXT_ENGINE_PAGED=1` (off by default) also turns the engine's own 4 GiB window into pool pages.
+
 **2026-11-26: a decision's questions read their shared input once (`0017`).** Each question used to prefill the whole
 input again (0.83 s a question on a 1,809-token input). The questions' common prompt start is now fed once, its caches
 kept, and each question read from a copy: 1 / 4 / 8 questions take 0.92 / 1.22 / 1.61 s instead of 0.85 / 3.34 / 6.67,

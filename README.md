@@ -109,29 +109,58 @@ context and 204K tokens.
 
 </details>
 
-A conversation's next turn resumes from the prompt cache instead of reading its whole history again. Three things keep
-long agent sessions cached:
+A conversation's next turn resumes from a kept state of its earlier turns instead of reading its whole history again.
+Four things keep long agent sessions and their sub-agents cached:
 
-- **The prompt cache** (`PROMPT_CACHE_GIB`) keeps whole states of recent conversations in memory, at about 16 KiB a token.
-- **Partial keep** (`TENSORFOLD_PROMPT_CACHE_PARTIAL=1`, patch `0013`) lets a conversation longer than the cache keep
-  the furthest state that fits, so its next turn reads only the rest.
+- **Shared pages** (`TF_KV_SHARE`, patch `0018`) keep each kept state's rows on the KV pool's pages, so requests that
+  start with the same prompt read the same pages. A system prompt that many sub-agents send at once is prefilled once,
+  and a resume copies only the model's 110 MiB recurrent state. It keeps 12 states and is on whenever
+  `TF_FLASHNEXT_KV_PAGES` is set.
+- **The prompt cache** (`PROMPT_CACHE_GIB`) is the memory for kept states. With shared pages, it pays for the 12 states'
+  recurrent parts and the rest of it becomes pool pages.
+- **Partial keep** (`TENSORFOLD_PROMPT_CACHE_PARTIAL=1`, patch `0013`) lets a conversation longer than the copy cache
+  (`TF_KV_SHARE=0`) keep the furthest state that fits, so its next turn reads only the rest.
 - **The disk tier** (`SPILL_GIB`, patch `0012`) writes a state pushed out of memory to the SSD and reads it back when
-  its conversation returns.
+  its conversation returns. It does the same for states on shared pages.
 
-![Time to first token, cold and cached. A 189K-token conversation takes 92.67 s cold and 37.43 s with 122K tokens cached. A 48K-token conversation takes 22.72 s cold and 2.66 s read back from disk](docs/images/A-flash-next-turn-v46.jpg)
+![Time to first token, cold and cached. A 182K-token conversation takes 86.97 s cold and 0.22 s with 182K tokens cached. A 46K-token conversation takes 19.81 s cold and 3.64 s read back from disk](docs/images/A-flash-next-turn-v49.jpg)
 
 <details>
 <summary>Exact numbers</summary>
 
 | Case | Prompt tokens | Cached tokens | Time to first token |
 | --- | ---: | ---: | ---: |
-| 189K conversation, first turn | 189,201 | 0 | 92.67 s |
-| 189K conversation, next turn (partial keep) | 189,248 | 122,368 | 37.43 s |
-| 48K conversation, first turn | 48,422 | 0 | 22.72 s |
-| 48K conversation, back from the disk tier | 48,422 | 48,415 | 2.66 s |
+| 182K conversation, first turn | 181,602 | 0 | 86.97 s |
+| 182K conversation, next turn | 181,623 | 181,504 | 0.22 s |
+| 46K conversation, first turn | 45,687 | 0 | 19.81 s |
+| 46K conversation, back from the disk tier | 45,687 | 45,568 | 3.64 s |
 
-These numbers use a 2.1 GiB prompt cache. A 3.6 GiB cache brings a 122K conversation's next turn down to 0.31 s, but it
-needs memory that the lab's Spark keeps for other services.
+These numbers use the default settings, `TF_KV_SHARE=12` with `PROMPT_CACHE_GIB=4` and `SPILL_GIB=64`. Two 115K-token
+prompts pushed the 46K conversation out of memory before it came back, and its reply matched the cold one.
+
+</details>
+
+Sub-agents that start together with one system prompt share it the same way. The first agent prefills it, and the
+others wait for its pages instead of prefilling their own copy.
+
+![Sub-agents sharing one system prompt. 14 agents with the same 12K-token system prompt all reply in 16.9 s with shared pages and 81.3 s without, and the server prefills 12K tokens instead of 165K](docs/images/A-flash-swarm-v49.jpg)
+
+<details>
+<summary>Exact numbers</summary>
+
+| Agents | Shared pages | Until every agent has replied | First token, median | First token, worst | Tokens prefilled |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | no | 6.9 s | 5.18 s | 5.18 s | 11,820 |
+| 4 | no | 23.4 s | 13.51 s | 20.66 s | 47,239 |
+| 8 | no | 46.0 s | 32.26 s | 41.51 s | 94,569 |
+| 14 | no | 81.3 s | 47.46 s | 78.21 s | 165,289 |
+| 1 | yes | 7.0 s | 5.38 s | 5.38 s | 11,830 |
+| 4 | yes | 9.2 s | 5.59 s | 5.87 s | 11,859 |
+| 8 | yes | 11.7 s | 6.03 s | 6.99 s | 12,041 |
+| 14 | yes | 16.9 s | 6.95 s | 12.27 s | 12,397 |
+
+Each agent sends the same 11.8K-token system prompt and its own question and writes up to 128 tokens, with thinking off
+and greedy decoding (`tools/swarm_bench.py`). "No" is `TF_KV_SHARE=0`. Both settings give the same 27 replies.
 
 </details>
 
@@ -261,6 +290,7 @@ they're on [tensorfold-gl](https://github.com/Loke-60000/tensorfold-gl/tree/abla
 | `0015` | decisions run in steps beside decoding requests, through an identity | Loke-60000 |
 | `0016` | `TENSORFOLD_DECISION_IDS`, decision model ids | Loke-60000 |
 | `0017` | a decision's questions read their shared input once | Loke-60000 |
+| `0018` | `TF_KV_SHARE` for Flash Next, kept prompt states on the shared page pool | Loke-60000 |
 
 The patches are tested with `tools/exact.py`, `tools/toolcheck.py`, `tools/disk_check.py` and the engine's host tests.
 Drafted replies, concurrent replies and replies resumed from disk all match a plain one-at-a-time reply, and applying
