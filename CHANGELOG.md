@@ -5,6 +5,14 @@ Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:
 
 ## Unreleased
 
+**2026-11-28: concurrent requests run together again with shared pages (`0018`).** Kept states hold pool pages,
+and a freed page went back on top of the free stack, so a stream's recurrent run went straight to the next kept state.
+Once kept states sat across the top of the pool, no new stream found a run free: 15 requests with one short prompt ran
+one at a time (median first token 35 s) and each was requeued for memory until another ended. Pages now go out lowest
+first, so runs stay whole at the top, and a stream that finds no run evicts idle kept states until one is free. With
+182K and 115K-token states on the pool, 15 requests decode 365.8 tok/s together; `exact.py`, `toolcheck.py` and the
+27 swarm replies are unchanged.
+
 **2026-11-28: kept prompt states share the page pool (`0018`).** Flash Next kept each prompt state as a whole copy, so
 sub-agents that started together with one system prompt each prefilled it. With `TF_FLASHNEXT_KV_PAGES` set,
 `TF_KV_SHARE=12` (the new default) keeps a state's rows on the pool's pages. Requests with the same prompt start share
