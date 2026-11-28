@@ -1,0 +1,2225 @@
+diff --git a/docs/known-issues.md b/docs/known-issues.md
+index 5828104e1..6d657b862 100644
+--- a/docs/known-issues.md
++++ b/docs/known-issues.md
+@@ -11,6 +11,10 @@ release fixes it, and the release notes say which one.
+ - Dory on CUDA with `TF_KV_SHARE=n`: a kept state resumes on a 256-token page edge, so a turn prefills up to 255 more
+   tokens than the copy store would. A short resume that also keeps a new state can start 17-23 ms later than the copy
+   store's on a GB10 (153 against 130 ms at 3K tokens). Each state's sliding caches take 12 pool pages (168 MiB at two loops).
++- Flash Next on CUDA with `TF_KV_SHARE=n`: a kept state resumes on a 256-token page edge (the copy store resumes at
++  any token), so a turn prefills up to 255 more tokens. With the MTP head loaded, only drafting streams keep states,
++  since a stream without drafts leaves the head's rows on its pages unwritten. With `--spill-gib`, states the store
++  evicts are written in the copy store's image, so either store reads the other's files; only page-edge states read back.
+ - Kolibri-1 on CUDA with `TF_KV_SHARE=n`: the prompt store keeps whole 512-token pages, so a shared start shorter
+   than a page (a chat template's first 45 tokens, say) is not reused, and a prompt is cut at a page boundary. On a GB10,
+   cold 2K chat prompts take about 10% longer to the first token than without the store (0.87 against 0.79 s). Decode
+diff --git a/docs/profiles.md b/docs/profiles.md
+index 38aa9ab81..9b78cd27c 100644
+--- a/docs/profiles.md
++++ b/docs/profiles.md
+@@ -46,7 +46,10 @@ Coverage includes:
+   switches `TF_GLM_HOST_CACHE`, `TF_GLM_VISION_HOST` (off unless `1`) and `TF_GLM_PDL`, `TF_GLM_PROMPT_STEPS`,
+   `TF_GLM_SHARED` (on unless `0`).
+ - Nemotron and Nemotron Omni on CUDA: `TF_KV_PAGES`, with their existing default-on parser.
+-- Gemma 4, Kolibri-1, Spark2.5, Dory and GLM on the core CUDA page adapter: `TF_KV_SHARE`, where the adapter is served.
++- Gemma 4, Kolibri-1, Spark2.5, Dory, GLM and Flash Next on the core CUDA page adapter: `TF_KV_SHARE`, where the
++  adapter is served. Flash Next needs `TF_FLASHNEXT_KV_PAGES` and one GPU, and puts every stream on the pool's pages.
++- Flash Next on CUDA: `TF_FLASHNEXT_ENGINE_PAGED=1` plans the engine's own stream as a pool lane, so its window's bytes
++  are pool pages instead of a window set aside beside the pool; the startup line says "the engine's own and N more".
+   Dory's `TF_KV_SHARE` also puts its full-attention caches in pool pages, as `TENSORFOLD_DORY_KV_PAGES=1` does;
+   with `TENSORFOLD_DORY_KV_PAGES=0` it refuses to load, by both names. With the switch unset, the startup line
+   shows `TENSORFOLD_DORY_KV_PAGES=1 (arithmetic, TF_KV_SHARE)` and kept states carry the same identity as `=1`.
+diff --git a/zig/src/core/kv_prompts.zig b/zig/src/core/kv_prompts.zig
+index 19518d71b..2480ecc02 100644
+--- a/zig/src/core/kv_prompts.zig
++++ b/zig/src/core/kv_prompts.zig
+@@ -116,6 +116,24 @@ pub const Blob = struct {
+     }
+ };
+ 
++/// TF_KV_SHARE's disk tier: a kept state as its image is written and read, the family's snapshot of what is not rows
++/// and the pool pages holding its rows in token order. One the family makes (a blank to read into) and its `pages`
++/// come from the pool's allocator.
++pub const PagedState = struct { saved: *anyopaque, pages: []u32 };
++
++/// The tokens a stream's states are kept under: its content key (an image by its bytes, an identity apart from the stock
++/// model), else its prompt when it has no image; null: an image with no key, which no store may match by tokens.
++pub fn cacheKey(s: anytype) ?[]const u32 {
++    if (s.key.len != 0) return if (s.key.len == s.prompt_len) s.key else null;
++    return if (s.images.len == 0) s.prompt() else null;
++}
++
++/// Whether a stream's pass may resume and keep states: a key, every prompt row its own (no prompt logprobs), the rows
++/// the served model writes (an untaught pass leaves its learned neurons out) and a reply drawn (no embedding).
++pub fn cacheable(s: anytype) bool {
++    return s.prompt_logprobs == null and !s.untaught and s.embedding == null and cacheKey(s) != null;
++}
++
+ /// TF_KV_SHARE=n: keep prompts as pool pages and at most n states past them (0, empty or unset: copies, as before).
+ pub fn sharing() error{BadKvShare}!usize {
+     const v = @import("profile").given(.TF_KV_SHARE) orelse return 0;
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index 6c2a047cd..741b9f05a 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -64,6 +64,7 @@ pub const LaneHost = struct {
+     disk_status: ?api.Status.DiskCache = null, // published under mutex beside it
+     cache_at: i64 = 0, // wall-clock ms of the last full cache and disk copy (republished at 1 Hz at most)
+     cache: ?*pc.Store = null, // kept prompt states (engine thread only); the backend restores and saves them
++    shared: ?*@import("prompt_radix.zig").Store = null, // TF_KV_SHARE: the family's store over its pool pages, when `cache` is null (engine thread only)
+     recall: ?*lanes.recall_store.Store = null, // Recall's record: drafts from earlier requests (lane_host_recall.zig)
+     decoded_rows: bool = false, // the backend prefills Request.decode_spans with decoded rows' arithmetic, cache or not
+     health: ?api.HealthSource = null,
+diff --git a/zig/src/core/lane_host_fetch.zig b/zig/src/core/lane_host_fetch.zig
+index a1f7007bf..458e50d50 100644
+--- a/zig/src/core/lane_host_fetch.zig
++++ b/zig/src/core/lane_host_fetch.zig
+@@ -4,6 +4,7 @@ const api = @import("engine_api.zig");
+ const LaneHost = @import("lane_host.zig").LaneHost;
+ const Job = LaneHost.Job;
+ const prefetch = @import("rows_prefetch.zig");
++const rows_store = @import("rows_store.zig");
+ const write = @import("rows_write.zig");
+ const Name = @import("rows_chain.zig").Name;
+ 
+@@ -12,8 +13,7 @@ pub const Ticket = struct { looked: bool = false, name: ?Name = null, writing: ?
+ 
+ /// Reads no queued request names go; then reads start for queued requests a disk state serves (the lock held).
+ pub fn queue(h: *LaneHost) void {
+-    const store = h.cache orelse return;
+-    const r = store.disk orelse return;
++    const r = disk(h) orelse return;
+     if (r.fetch) |f| f.sweep(h, named);
+     if (h.admitted.items.len == 0) return; // alone: its state is read where it is admitted, as before
+     var fetcher: ?*prefetch.Prefetch = null;
+@@ -32,19 +32,39 @@ pub fn queue(h: *LaneHost) void {
+                 continue;
+             };
+             job.fetch.writing = null;
+-        } else if (prefetch.writing(store, q.cacheKey(), q.chunks, h.spans(q))) |name| {
++        } else if (writing(h, q)) |name| {
+             job.fetch.writing = name;
+             job.fetch.since = write.nowNs();
+             continue;
+         }
+         job.fetch.looked = true;
+-        job.fetch.name = f.start(r, prefetch.choose(store, q.cacheKey(), q.chunks, h.spans(q)) orelse continue);
++        job.fetch.name = f.start(r, choose(h, q) orelse continue);
+     }
+ }
+ 
++/// The disk tier of the host's store: the copy store's, or TF_KV_SHARE's store over the family's pages.
++fn disk(h: *LaneHost) ?*rows_store.Rows {
++    if (h.cache) |s| return s.disk;
++    return if (h.shared) |s| s.disk else null;
++}
++
++/// A save of a state serving `q` still being written, which the read would wait for.
++fn writing(h: *LaneHost, q: *const api.Request) ?Name {
++    if (h.cache) |s| return prefetch.writing(s, q.cacheKey(), q.chunks, h.spans(q));
++    const s = h.shared.?;
++    return prefetch.writingPast(s.disk.?, s.have(q.cacheKey()), q.cacheKey(), &.{}, &.{}, null);
++}
++
++/// The disk state a lookup of `q` would read back now, as that store's lookup chooses it.
++fn choose(h: *LaneHost, q: *const api.Request) ?usize {
++    if (h.cache) |s| return prefetch.choose(s, q.cacheKey(), q.chunks, h.spans(q));
++    const s = h.shared.?;
++    return s.diskChoice(q.cacheKey(), s.have(q.cacheKey()));
++}
++
+ /// Whether queued `job` waits for its read: still going and inside the bound (the lock held).
+ pub fn held(h: *LaneHost, job: *const Job) bool {
+-    const r = (h.cache orelse return false).disk orelse return false;
++    const r = disk(h) orelse return false;
+     const f = r.fetch orelse return false;
+     if (job.fetch.writing) |name| {
+         if (write.nowNs() - job.fetch.since >= f.limits.wait_ns) return false;
+@@ -56,7 +76,7 @@ pub fn held(h: *LaneHost, job: *const Job) bool {
+ 
+ /// Stop notifications after engine drain; a blocked read keeps only its private memory.
+ pub fn stop(h: *LaneHost) void {
+-    const f = ((h.cache orelse return).disk orelse return).fetch orelse return;
++    const f = (disk(h) orelse return).fetch orelse return;
+     f.stopAt(write.nowNs());
+ }
+ 
+diff --git a/zig/src/core/lane_host_prefix.zig b/zig/src/core/lane_host_prefix.zig
+index 1941b39a6..0e1f75d5d 100644
+--- a/zig/src/core/lane_host_prefix.zig
++++ b/zig/src/core/lane_host_prefix.zig
+@@ -36,19 +36,53 @@ pub fn waiting(job: *const Job) bool {
+ /// Whether `job`, picked for a lane, waits instead: a fill short of a cut its lookup would resume (lock held).
+ pub fn waits(h: *LaneHost, job: *Job) bool {
+     if (job.prefix.waited or h.prefix.ns <= 0 or !h.core.fills()) return false; // a request waits once: no cycle
+-    const store = h.cache orelse return false;
++    if (!keyed(job.request)) return false;
++    if (h.cache) |store| return pick(h, job, Copies{ .h = h, .store = store });
++    if (h.shared) |store| return pick(h, job, Pages{ .store = store });
++    return false;
++}
++
++/// The host's copy store: a job's marks are its lookup's.
++const Copies = struct {
++    h: *LaneHost,
++    store: *@import("prompt_cache.zig").Store,
++
++    fn have(c: Copies, r: *const api.Request) u32 {
++        return if (c.store.find(r.cacheKey(), r.chunks, c.h.spans(r))) |e| e.at else 0;
++    }
++    fn gap(c: Copies) u32 {
++        return c.store.rules.min_gap;
++    }
++    fn serves(c: Copies, r: *const api.Request, l: *const Job, at: u32) bool {
++        return c.store.wouldServe(r.cacheKey(), r.chunks, c.h.spans(r), l.request.cacheKey(), c.h.spans(l.request), at);
++    }
++};
++
++/// TF_KV_SHARE's store over the family's pages: a fill's marks are the plan the store gave at its admission.
++const Pages = struct {
++    store: *@import("prompt_radix.zig").Store,
++
++    fn have(p: Pages, r: *const api.Request) u32 {
++        return p.store.have(r.cacheKey());
++    }
++    fn gap(p: Pages) u32 {
++        return p.store.rules.min_gap;
++    }
++    fn serves(p: Pages, r: *const api.Request, l: *const Job, at: u32) bool {
++        return p.store.wouldServe(r.cacheKey(), l.request.cacheKey(), at);
++    }
++};
++
++/// The fill whose furthest cut `store` (Copies or Pages) says would serve `job` past what it holds, waited for.
++fn pick(h: *LaneHost, job: *Job, store: anytype) bool {
+     const r = job.request;
+-    if (!keyed(r)) return false;
+-    const spans = h.spans(r);
+-    const have: u32 = if (store.find(r.cacheKey(), r.chunks, spans)) |e| e.at else 0;
+-    const least = have +| @max(store.rules.min_gap, 1); // a cut this far past what is kept already
++    const least = store.have(r) +| @max(store.gap(), 1); // a cut this far past what is kept already
+     var best: Waiting = .{};
+     for (h.filling.items) |l| { // admitted fills never wait, so the oldest always runs
+         if (!l.started or l.prefilled != null or l.request.background or !keyed(l.request)) continue;
+         for (l.marks) |at| {
+             if (at <= l.reached or at < least or at <= best.at) continue;
+-            if (store.wouldServe(r.cacheKey(), r.chunks, spans, l.request.cacheKey(), h.spans(l.request), at))
+-                best = .{ .leader = l, .id = l.id, .at = at };
++            if (store.serves(r, l, at)) best = .{ .leader = l, .id = l.id, .at = at };
+         }
+     }
+     if (best.leader == null) return false;
+diff --git a/zig/src/core/lane_host_prefix_share_test.zig b/zig/src/core/lane_host_prefix_share_test.zig
+new file mode 100644
+index 000000000..18790c11d
+--- /dev/null
++++ b/zig/src/core/lane_host_prefix_share_test.zig
+@@ -0,0 +1,238 @@
++//! The prefix wait under TF_KV_SHARE: the family's store over pool pages (prompt_radix) answers the host's questions,
++//! and a follower adopts the leader's kept pages instead of prefilling them (fake backend and pages, real store).
++const std = @import("std");
++const lanes = @import("lanes");
++const api = @import("engine_api.zig");
++const radix = @import("prompt_radix.zig");
++const LaneHost = api.LaneHost;
++const Id = api.Id;
++const Event = api.Event;
++const Request = api.Request;
++const Reason = api.Reason;
++const gpa = std.testing.allocator;
++
++const page = 16;
++const system_len = 1030; // the shared system prompt
++const cut = 1024; // its last page edge, the cut its fill keeps
++const prompt_len = system_len + 16;
++const unrelated = 4; // the request at this index starts with another system prompt
++
++/// Page holders as kv_pool counts them (that pool is a module of its own, outside the engine seam).
++const Pages = struct {
++    refs: [512]u32 = @splat(0),
++
++    fn of(ptr: *anyopaque) *Pages {
++        return @ptrCast(@alignCast(ptr));
++    }
++    fn view(p: *Pages) radix.Pages {
++        return .{ .ptr = p, .bytes = 1, .vtable = &.{ .retain = retain, .release = release, .holders = holders, .available = available } };
++    }
++    fn retain(ptr: *anyopaque, id: u32) void {
++        of(ptr).refs[id] += 1;
++    }
++    fn release(ptr: *anyopaque, id: u32) void {
++        of(ptr).refs[id] -= 1;
++    }
++    fn holders(ptr: *anyopaque, id: u32) u32 {
++        return of(ptr).refs[id];
++    }
++    fn available(ptr: *anyopaque) usize {
++        var n: usize = 0;
++        for (of(ptr).refs) |r| n += @intFromBool(r == 0);
++        return n;
++    }
++    /// A free page, held once.
++    fn take(p: *Pages) !u32 {
++        const id = std.mem.indexOfScalar(u32, &p.refs, 0) orelse return error.LaneMemory;
++        p.refs[id] = 1;
++        return @intCast(id);
++    }
++};
++
++/// A backend keeping its prompts as a family on the pool does: the store's plan at its first chunk (the deepest kept
++/// state restored, its pages adopted), a keep at each mark, then the host's hook. The fake's own functions run the rest.
++const Family = struct {
++    target: *lanes.fake.Fake,
++    fake: *const lanes.backend.Backend.VTable,
++    store: *radix.Store,
++    pool: *Pages,
++    lanes: std.AutoHashMapUnmanaged(*lanes.Stream, Lane) = .empty,
++    adopted: [8]usize = @splat(0), // pages each request adopted, by its first prompt token's slot
++
++    const Lane = struct { ids: std.ArrayList(u32) = .empty, marks: []const u32 = &.{}, host: ?lanes.stream.MarkHook = null };
++    var it: *Family = undefined; // the fake's functions take the fake: the test's one family
++
++    fn step(ptr: *anyopaque, s: *lanes.Stream, rows: u32) anyerror!bool {
++        if (!it.lanes.contains(s)) try it.open(s);
++        return it.fake.prefill_step.?(ptr, s, rows);
++    }
++
++    fn open(f: *Family, s: *lanes.Stream) !void {
++        var adopt: std.ArrayList(u32) = .empty;
++        defer adopt.deinit(gpa);
++        const plan = try f.store.begin(gpa, s.prompt(), s.history_len, s.shared_prefixes, s, &adopt);
++        var l: Lane = .{ .marks = plan.marks, .host = s.reuse.hook };
++        try l.ids.appendSlice(gpa, adopt.items);
++        while (l.ids.items.len < (s.prompt().len + page - 1) / page) try l.ids.append(gpa, try f.pool.take());
++        f.adopted[slot(s)] = adopt.items.len;
++        s.reuse.marks = plan.marks;
++        s.reuse.hook = .{ .ptr = f, .at = keep };
++        try f.lanes.put(gpa, s, l);
++    }
++
++    fn slot(s: *const lanes.Stream) usize {
++        return (s.prompt()[system_len] - 300) >> 4;
++    }
++
++    fn keep(ptr: *anyopaque, s: *lanes.Stream, at: u32) void {
++        const f: *Family = @ptrCast(@alignCast(ptr));
++        const l = f.lanes.getPtr(s).?;
++        var path: [prompt_len / page]u32 = undefined;
++        const n = at / page;
++        const kept = f.store.keep(s.prompt(), at, s, l.ids.items[0..n], path[0..n]);
++        for (path[0..kept.shared], l.ids.items[0..kept.shared]) |id, *mine| if (id != mine.*) { // the store's copy for the stream's
++            Pages.retain(f.pool, id);
++            Pages.release(f.pool, mine.*);
++            mine.* = id;
++        };
++        if (l.host) |h| h.at(h.ptr, s, at);
++    }
++
++    fn release(ptr: *anyopaque, s: *lanes.Stream) void {
++        if (it.lanes.fetchRemove(s)) |e| {
++            var l = e.value;
++            for (l.ids.items) |id| Pages.release(it.pool, id);
++            l.ids.deinit(gpa);
++            gpa.free(l.marks);
++        }
++        it.fake.release(ptr, s);
++    }
++
++    fn bytes(_: *anyopaque, at: u32) u64 {
++        return 64 + @as(u64, at);
++    }
++    fn save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!radix.Saved {
++        const t: *lanes.fake.Fake = @ptrCast(@alignCast(ptr));
++        return t.save(@ptrCast(@alignCast(owner.?)), at);
++    }
++    fn restore(_: *anyopaque, owner: ?*anyopaque, saved: radix.Saved) anyerror!void {
++        const s: *lanes.Stream = @ptrCast(@alignCast(owner.?));
++        const kept: *std.ArrayList(u32) = @ptrCast(@alignCast(saved));
++        s.reuse.saved = saved; // the fake seeds its history from it at the first chunk
++        s.reuse.at = @intCast(kept.items.len);
++    }
++    fn drop(ptr: *anyopaque, saved: radix.Saved) void {
++        const t: *lanes.fake.Fake = @ptrCast(@alignCast(ptr));
++        t.drop(saved);
++    }
++};
++
++const Box = struct {
++    mutex: std.Io.Mutex = .init,
++    tokens: std.ArrayList(u32) = .empty,
++    cached: ?u32 = null,
++    done: ?Reason = null,
++    fn event(ctx: *anyopaque, _: Id, e: *const Event) void {
++        const b: *Box = @ptrCast(@alignCast(ctx));
++        b.mutex.lockUncancelable(std.testing.io);
++        defer b.mutex.unlock(std.testing.io);
++        switch (e.*) {
++            .prefilled => |c| b.cached = c,
++            .tokens => |t| b.tokens.appendSlice(gpa, t) catch {},
++            .finished => |f| b.done = f.reason,
++            else => {},
++        }
++    }
++    fn wait(b: *Box) Reason {
++        while (true) {
++            b.mutex.lockUncancelable(std.testing.io);
++            const d = b.done;
++            b.mutex.unlock(std.testing.io);
++            if (d) |r| return r;
++            std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
++        }
++    }
++};
++
++const Run = struct {
++    boxes: [8]Box = @splat(.{}),
++    cached: [8]?u32 = @splat(null),
++    adopted: [8]usize = @splat(0),
++    waits: u64 = 0,
++    idle: bool = false,
++
++    fn deinit(r: *Run) void {
++        for (&r.boxes) |*b| b.tokens.deinit(gpa);
++    }
++};
++
++fn promptOf(buf: *[prompt_len]u32, i: usize) []const u32 {
++    const seed: u32 = if (i == unrelated) 500 else 100;
++    for (buf[0..system_len], 0..) |*t, k| t.* = seed + @as(u32, @intCast(k % 97));
++    for (buf[system_len..], 0..) |*t, k| t.* = 300 + @as(u32, @intCast(i * 16 + k));
++    return buf;
++}
++
++/// Five requests queued before the host starts, so they arrive together; `wait_ms` 0 turns the wait off.
++fn fanout(wait_ms: ?u32, out: *Run) !void {
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(gpa);
++    var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 13 };
++    defer target.deinit();
++    var pool: Pages = .{};
++    const copies: radix.Snapshots = .{ .ptr = &target, .vtable = &.{ .bytes = Family.bytes, .save = Family.save, .restore = Family.restore, .drop = Family.drop } };
++    var store = try radix.Store.init(gpa, copies, pool.view(), .{ .page = page, .min_gap = 256, .min_prompt = 0 });
++    errdefer store.deinit();
++    store.limit(.{ .pages = 512, .snaps = 8 });
++    var backend = target.stepped();
++    var family: Family = .{ .target = &target, .fake = backend.vtable, .store = &store, .pool = &pool };
++    defer family.lanes.deinit(gpa);
++    Family.it = &family;
++    var vtable = backend.vtable.*;
++    vtable.prefill_step = Family.step;
++    vtable.release = Family.release;
++    backend.vtable = &vtable;
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, backend, clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 8 });
++    host.shared = &store;
++    if (wait_ms) |ms| host.prefix.ns = @as(i96, ms) * std.time.ns_per_ms;
++    const e = host.engine();
++    var bufs: [5][prompt_len]u32 = undefined;
++    var reqs: [5]Request = undefined;
++    const shared = [_]u32{system_len};
++    for (0..5) |i| {
++        reqs[i] = .{ .prompt = promptOf(&bufs[i], i), .max_tokens = 6, .shared_prefixes = &shared };
++        try e.submit(@intCast(i + 1), &reqs[i], .{ .ctx = &out.boxes[i], .event = Box.event });
++    }
++    try host.start();
++    for (0..5) |i| {
++        try std.testing.expectEqual(Reason.length, out.boxes[i].wait());
++        out.cached[i] = out.boxes[i].cached;
++    }
++    host.stop();
++    out.waits = host.prefix.waits;
++    out.adopted = family.adopted;
++    store.deinit(); // the tree's pages back: the streams gave theirs at release
++    out.idle = Pages.available(&pool) == pool.refs.len;
++}
++
++test "TF_KV_SHARE prefix wait: requests on a system prompt another is filling wait for its keep and adopt its pages" {
++    var on: Run = .{};
++    defer on.deinit();
++    try fanout(null, &on);
++    var off: Run = .{};
++    defer off.deinit();
++    try fanout(0, &off);
++    for (0..5) |i| try std.testing.expectEqualSlices(u32, off.boxes[i].tokens.items, on.boxes[i].tokens.items); // resumed == fresh
++    // the first fills the system prompt; three wait for its cut and adopt its 64 pages; the unrelated one neither waits nor is waited for
++    try std.testing.expectEqualSlices(?u32, &.{ 0, cut, cut, cut, 0 }, on.cached[0..5]);
++    try std.testing.expectEqualSlices(usize, &.{ 0, cut / page, cut / page, cut / page, 0 }, on.adopted[0..5]);
++    try std.testing.expectEqual(@as(u64, 3), on.waits);
++    try std.testing.expect(on.idle);
++    // off (TENSORFOLD_PREFIX_WAIT_MS=0): every prompt filling side by side computes the system prompt itself
++    try std.testing.expectEqualSlices(?u32, &.{ 0, 0, 0, 0, 0 }, off.cached[0..5]);
++    try std.testing.expectEqual(@as(u64, 0), off.waits);
++    try std.testing.expect(off.idle);
++}
+diff --git a/zig/src/core/lane_host_test.zig b/zig/src/core/lane_host_test.zig
+index 2eb640807..7be56da7b 100644
+--- a/zig/src/core/lane_host_test.zig
++++ b/zig/src/core/lane_host_test.zig
+@@ -597,5 +597,6 @@ test {
+     _ = @import("lane_host_rows_test.zig");
+     _ = @import("lane_host_many_test.zig");
+     _ = @import("lane_host_prefix_test.zig");
++    _ = @import("lane_host_prefix_share_test.zig");
+     _ = @import("lane_host_loop_stop_test.zig");
+ }
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+index 491dc3829..1e6da75fb 100644
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -31,6 +31,12 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+         job.marks = l.marks;
+         reuse = .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept } };
+     } else |_| {};
++    // TF_KV_SHARE: the backend plans and keeps in its own store; the plan it would make now and its hook (how far the
++    // pass stands) are the prefix wait's
++    if (h.cache == null) if (h.shared) |store| if (!r.promptOnly() and r.prompt_logprobs == null and !r.untaught) {
++        job.marks = store.plannedMarks(h.gpa, r.cacheKey(), r.history_len, r.shared_prefixes) catch return !h.drop(job, "out of memory");
++        reuse.hook = .{ .ptr = job, .at = Job.kept };
++    };
+     if (h.proposers) |ps| {
+         job.custom = ps.make(ps.ctx, h.gpa, r.prompt, r.eos) catch return !h.drop(job, "the drafter could not start");
+     } else job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match }) catch return !h.drop(job, "the drafter could not start");
+diff --git a/zig/src/core/profile.zig b/zig/src/core/profile.zig
+index 039e8c2c6..5d91d1cd3 100644
+--- a/zig/src/core/profile.zig
++++ b/zig/src/core/profile.zig
+@@ -13,6 +13,7 @@ pub const Switch = enum {
+     TF_KV_SHARE,
+     TF_FLASHNEXT_KV_PAGES,
+     TF_FLASHNEXT_KV_PAGES_ALL,
++    TF_FLASHNEXT_ENGINE_PAGED,
+     TF_KV_PAGES,
+     TF_GLM_KV_HOST,
+     TF_GLM_KV_HOST_SHARED,
+@@ -143,9 +144,10 @@ pub const entries = [_]Entry{
+     .{ .id = .TF_QWEN_KV_PAGES, .families = qwen, .class = .identical, .effect = "KV pool page size; memory and workload tradeoffs", .evidence = "#1357" },
+     .{ .id = .TF_QWEN_KV_PAGES_ALL, .families = qwen, .class = .debug, .syntax = .one, .effect = "Put the engine's own stream on pages too", .evidence = "#1357" },
+     .{ .id = .TF_QWEN_KV_SHARE, .families = qwen, .class = .identical, .effect = "Keep prompt pages and bounded recurrent snapshots", .evidence = "#1357" },
+-    .{ .id = .TF_KV_SHARE, .families = &.{ "gemma4", "gemma4_unified", "kolibri1", "spark2_5", "glm5_next", "dory" }, .class = .identical, .effect = "Keep prompt states over the core KV pool", .evidence = "#1657" },
++    .{ .id = .TF_KV_SHARE, .families = &.{ "gemma4", "gemma4_unified", "kolibri1", "spark2_5", "glm5_next", "dory", "qwen4_exp" }, .class = .identical, .effect = "Keep prompt states over the core KV pool", .evidence = "#1657" },
+     .{ .id = .TF_FLASHNEXT_KV_PAGES, .families = flash, .class = .experimental, .effect = "KV pool page size; fast-profile qualification pending", .evidence = "#1660" },
+     .{ .id = .TF_FLASHNEXT_KV_PAGES_ALL, .families = flash, .class = .debug, .syntax = .one, .effect = "Put every stream on pool pages for checks", .evidence = "#1660" },
++    .{ .id = .TF_FLASHNEXT_ENGINE_PAGED, .families = flash, .class = .identical, .syntax = .one, .effect = "Plan the engine's own stream as a pool lane: its window's bytes become pool pages", .evidence = "gl-lab kv-share" },
+     .{ .id = .TF_KV_PAGES, .families = &.{"glm5_next"}, .class = .identical, .syntax = .auto, .effect = "GLM KV pool pages; auto from two ranks with BF16, windows with FP8", .evidence = "#1322" },
+     .{ .id = .TF_KV_PAGES, .families = &.{ "nemotron_h", "nemotron_h_omni" }, .class = .identical, .report_values = &.{ "0", "all" }, .effect = "Nemotron KV pool pages by default; exact 0 disables, exact all pages every stream", .evidence = "#781" },
+     .{ .id = .TF_GLM_KV_HOST, .families = &.{"glm5_next"}, .class = .identical, .syntax = .one, .effect = "Keep the DSA layers' latent rows on pinned host pages", .evidence = "#1795" },
+diff --git a/zig/src/core/prompt_radix.zig b/zig/src/core/prompt_radix.zig
+index e1fd5586e..4ea675bc4 100644
+--- a/zig/src/core/prompt_radix.zig
++++ b/zig/src/core/prompt_radix.zig
+@@ -41,6 +41,16 @@ pub fn pagesOf(comptime T: type, owner: *T, bytes: u64) Pages {
+ }
+ 
+ pub const Plan = pc.Plan;
++pub const Spill = tree_mod.Spill;
++
++/// TF_KV_SHARE's disk tier read back: a state reaching past `have` that pays to read, its rows in pages it holds.
++pub const Recall = struct {
++    ctx: *anyopaque,
++    call: *const fn (ctx: *anyopaque, prompt: []const u32, have: u32) ?Recalled,
++};
++
++/// A state read from disk: the family's snapshot, `at`, and the pages holding its rows (one hold each, `gpa`'s slice).
++pub const Recalled = struct { saved: Saved, at: u32, bytes: u64, pages: []u32 };
+ /// A paged store's `keep`: whether the mark holds a state, and how many leading pages the stream swaps for the store's.
+ pub const Kept = struct { held: bool, shared: usize };
+ 
+@@ -50,6 +60,10 @@ pub const Store = struct {
+     limits: Limits = .{},
+     /// The tokens of recently planned shared cuts, hashed (at most SHARED_KEYS).
+     shared_keys: std.ArrayList(u64) = .empty,
++    /// The disk tier's reads, asked before a lookup settles for what RAM holds (null: none).
++    recall: ?Recall = null,
++    /// The disk tier those reads come from, which the host's read-ahead reads for queued requests too (null: none).
++    disk: ?*pc.rows.Rows = null,
+ 
+     const SHARED_KEYS = 64;
+ 
+@@ -91,10 +105,51 @@ pub const Store = struct {
+         return s.tree.deepest(prompt, (prompt.len - s.past()) / s.rules.page * s.rules.page, s.step());
+     }
+ 
++    /// Whether a state `kept`'s pass keeps at `at` would serve `prompt`: a cut it may resume, the same tokens through it
++    /// and its lookahead, and a token of `prompt` left to prefill (the prefix wait's test, as the copy store's).
++    pub fn wouldServe(s: *const Store, prompt: []const u32, kept: []const u32, at: u32) bool {
++        const n = @as(usize, at) + s.rules.lookahead;
++        if (at == 0 or at % s.step() != 0 or at + s.past() > prompt.len or n > kept.len) return false;
++        return std.mem.eql(u32, prompt[0..n], kept[0..n]);
++    }
++
++    /// The disk state a lookup of `prompt` would read back past `have` (null: none): the longest it repeats, at a page
++    /// edge, that reads faster than its tokens past `have` prefill when both rates are known.
++    pub fn diskChoice(s: *const Store, prompt: []const u32, have_at: u32) ?usize {
++        const r = s.disk orelse return null;
++        var best: ?usize = null;
++        for (r.states.items, 0..) |*st, i| {
++            if (st.at <= have_at or st.at % s.rules.page != 0 or !r.matches(st, prompt, &.{}, &.{})) continue;
++            if (best != null and st.at <= r.states.items[best.?].at) continue;
++            if (r.prefill_rate > 0 and r.read_rate > 0 and @as(f64, @floatFromInt(st.own +| st.rows)) / r.read_rate >= @as(f64, @floatFromInt(st.at - have_at)) / r.prefill_rate) continue;
++            best = i;
++        }
++        return best;
++    }
++
++    /// The position a lookup of `prompt` would resume at now (0: none).
++    pub fn have(s: *const Store, prompt: []const u32) u32 {
++        return if (s.find(prompt)) |n| n.end else 0;
++    }
++
++    /// The marks `begin` would plan for `prompt` now (a new slice in `a`), with no restore, count or eviction: what the
++    /// host's prefix wait expects a fill to keep before the backend's own pass begins.
++    pub fn plannedMarks(s: *const Store, a: Allocator, prompt: []const u32, history_len: u32, shared: []const u32) ![]const u32 {
++        if (!s.on()) return a.alloc(u32, 0);
++        const found = s.find(prompt);
++        const all = try s.marks(a, prompt, if (found) |n| n.end else 0, history_len, shared, if (found) |n| n.entry.?.last else &.{});
++        var n: usize = 0;
++        for (all) |m| if (m / s.rules.page <= s.limits.pages) { // as `fitting` keeps them
++            @constCast(all)[n] = m;
++            n += 1;
++        };
++        return a.realloc(@constCast(all), n);
++    }
++
+     /// Restores the longest state `prompt` resumes into `owner`, its pages into `adopt` (held once more); plans marks.
+     pub fn begin(s: *Store, a: Allocator, prompt: []const u32, history_len: u32, shared: []const u32, owner: ?*anyopaque, adopt: *std.ArrayList(u32)) !Plan {
+         if (!s.on()) return .{ .marks = try a.alloc(u32, 0) };
+-        const found = s.find(prompt);
++        const found = s.fromDisk(prompt, s.find(prompt));
+         if (found == null) s.tree.counts.misses += 1;
+         const resume_at: u32 = if (found) |n| n.end else 0;
+         const planned = try s.marks(a, prompt, resume_at, history_len, shared, if (found) |n| n.entry.?.last else &.{});
+@@ -121,6 +176,38 @@ pub const Store = struct {
+         return .{ .from = from, .marks = marks_ };
+     }
+ 
++    /// The disk tier's state for `prompt` past `ram`, made a node of the tree; else `ram`.
++    fn fromDisk(s: *Store, prompt: []const u32, ram: ?*Node) ?*Node {
++        const r = s.recall orelse return ram;
++        const got = r.call(r.ctx, prompt, if (ram) |n| n.end else 0) orelse return ram;
++        const t = &s.tree;
++        defer {
++            for (got.pages) |id| t.pages.vtable.release(t.pages.ptr, id); // the tree holds what it took
++            t.gpa.free(got.pages);
++        }
++        const n = s.held(prompt, got) catch |err| {
++            t.family.vtable.drop(t.family.ptr, got.saved);
++            note("keeping {d} tokens read from disk failed ({s}); prefilling them", .{ got.at, @errorName(err) });
++            return ram;
++        };
++        return n;
++    }
++
++    /// `got` put in the tree as `prompt`'s state at `got.at`: its pages where the tree holds none, a room made first.
++    fn held(s: *Store, prompt: []const u32, got: Recalled) !*Node {
++        const t = &s.tree;
++        while (t.snaps + 1 > s.limits.snaps) t.evict(s.victim(prompt, null) orelse return error.NoRoom);
++        const path = try t.gpa.alloc(u32, got.pages.len);
++        defer t.gpa.free(path);
++        const last = try t.gpa.dupe(u32, prompt);
++        errdefer t.gpa.free(last);
++        const n = try t.insert(prompt[0 .. got.at + s.rules.lookahead], got.pages, path);
++        if (n.entry != null) return error.KeptAlready;
++        n.entry = .{ .saved = got.saved, .bytes = got.bytes, .born = @intCast(prompt.len), .used = t.clock, .last = last, .shared = false };
++        t.snaps += 1;
++        return n;
++    }
++
+     /// A restored state: it is now the prompt's (a failed restore drops it).
+     pub fn resumed(s: *Store, n: *Node, prompt: []const u32, ok: bool) void {
+         if (!ok) {
+diff --git a/zig/src/core/prompt_radix_tree.zig b/zig/src/core/prompt_radix_tree.zig
+index 2c6770ee5..9ae32083c 100644
+--- a/zig/src/core/prompt_radix_tree.zig
++++ b/zig/src/core/prompt_radix_tree.zig
+@@ -28,6 +28,12 @@ pub const Entry = struct {
+     branched: bool = false,
+ };
+ 
++/// TF_KV_SHARE's disk tier: a state written before it goes (its tokens and `ahead` more, its pages in token order).
++pub const Spill = struct {
++    ctx: *anyopaque,
++    call: *const fn (ctx: *anyopaque, tokens: []const u32, at: u32, saved: Saved, pages: []const u32) void,
++};
++
+ pub const Node = struct {
+     parent: ?*Node,
+     /// Tokens up to the end of this node.
+@@ -54,6 +60,7 @@ pub const Tree = struct {
+     held_pages: usize = 0,
+     snaps: usize = 0,
+     counts: Counts = .{},
++    spill: ?Spill = null,
+ 
+     pub fn init(gpa: Allocator, family: Snapshots, pages: Pages, page: usize, ahead: usize) !Tree {
+         const root = try gpa.create(Node);
+@@ -206,9 +213,10 @@ pub const Tree = struct {
+         return up;
+     }
+ 
+-    /// Frees the state at `n`, and the nodes below nothing keeps.
++    /// Frees the state at `n` (written to disk first with a spill), and the nodes below nothing keeps.
+     pub fn evict(t: *Tree, n: *Node) void {
+         const e = n.entry orelse return;
++        t.spillOne(n);
+         t.family.vtable.drop(t.family.ptr, e.saved);
+         t.gpa.free(e.last);
+         n.entry = null;
+@@ -217,6 +225,34 @@ pub const Tree = struct {
+         t.prune(n);
+     }
+ 
++    /// Every state the tree holds written to disk, nothing dropped (a closing server's, so a restart reads them back).
++    pub fn spillAll(t: *Tree) void {
++        t.spillBelow(t.root);
++    }
++
++    fn spillBelow(t: *Tree, n: *Node) void {
++        if (n.entry != null) t.spillOne(n);
++        for (n.kids.items) |k| t.spillBelow(k);
++    }
++
++    /// The state at `n` to the spill with its tokens and pages from the root; no memory for them: it is not written.
++    fn spillOne(t: *Tree, n: *Node) void {
++        const s = t.spill orelse return;
++        const e = n.entry orelse return;
++        const np = n.end / t.page;
++        const tokens = t.gpa.alloc(u32, n.end + t.ahead) catch return;
++        defer t.gpa.free(tokens);
++        const pages = t.gpa.alloc(u32, np) catch return;
++        defer t.gpa.free(pages);
++        var w: ?*Node = n;
++        while (w) |x| : (w = x.parent) if (x.parent) |p| {
++            @memcpy(pages[p.end / t.page ..][0..x.pages.len], x.pages);
++            @memcpy(tokens[p.end..][0 .. x.pages.len * t.page], x.tokens[0 .. x.pages.len * t.page]);
++        };
++        @memcpy(tokens[n.end..], n.tokens[n.pages.len * t.page ..][0..t.ahead]);
++        s.call(s.ctx, tokens, n.end, e.saved, pages);
++    }
++
+     /// Removes `start` and its parents while they hold no state and have nothing below them.
+     pub fn prune(t: *Tree, start: *Node) void {
+         var n = start;
+diff --git a/zig/src/core/rows_prefetch.zig b/zig/src/core/rows_prefetch.zig
+index 85aac5da5..72c713706 100644
+--- a/zig/src/core/rows_prefetch.zig
++++ b/zig/src/core/rows_prefetch.zig
+@@ -398,15 +398,21 @@ pub fn make(r: *Rows, _: std.Io, limits: Limits) !*Prefetch {
+ /// A compatible staged save is not readable until the engine publishes its complete files and state index.
+ pub fn writing(s: *pc.Store, prompt: []const u32, starts: []const u32, spans: []const modes.Span) ?Name {
+     const r = s.disk orelse return null;
+-    const w = r.worker orelse return null;
+     const have = s.find(prompt, starts, spans);
+-    var at: u32 = if (have) |e| e.at else 0;
++    return writingPast(r, if (have) |e| e.at else 0, prompt, starts, spans, s);
++}
++
++/// `writing` past `have_at` on `r`; `budget`: the copy store whose budget a state must fit (null: TF_KV_SHARE's store,
++/// whose states read into pool pages).
++pub fn writingPast(r: *Rows, have_at: u32, prompt: []const u32, starts: []const u32, spans: []const modes.Span, budget: ?*const pc.Store) ?Name {
++    const w = r.worker orelse return null;
++    var at = have_at;
+     var name: ?Name = null;
+     var jobs: [write.io.max_jobs]?*write.io.Job = undefined;
+     w.cancellations(&jobs);
+     for (jobs) |job| if (job) |j| {
+         if (j.generation != w.generation.load(.acquire) or j.at <= at) continue;
+-        if (s.most == 0 or r.blankBytes(j.at) > s.budget) continue;
++        if (budget) |s| if (s.most == 0 or r.blankBytes(j.at) > s.budget) continue;
+         const state: rows_store.State = .{ .name = j.name, .at = j.at, .tokens = j.tokens, .spans = j.spans, .starts = j.starts, .own = 0, .rows = 0, .used = 0, .shared = j.shared };
+         if (!r.matches(&state, prompt, starts, spans)) continue;
+         name = j.name;
+diff --git a/zig/src/families/flashnext/cuda_batch_marks.zig b/zig/src/families/flashnext/cuda_batch_marks.zig
+index b71e6c670..3e127de25 100644
+--- a/zig/src/families/flashnext/cuda_batch_marks.zig
++++ b/zig/src/families/flashnext/cuda_batch_marks.zig
+@@ -20,7 +20,7 @@ pub fn inPass(p: anytype) bool {
+ /// Each mark's n-gram tail: the window before the pass moved on by the mark's rows.
+ pub fn tails(p: anytype) !void {
+     for (p.hooks.marks) |m| if (cutOf(p, m)) |cut| {
+-        const dst = m.base + snap_at.tail(m.at, p.seq.kv);
++        const dst = m.base + snap_at.tail(m.rows, p.seq.kv);
+         try p.copy(dst, p.seq.tail.ptr, snap_at.tail_size);
+         try p.shiftWindow(dst, p.s.ple_nrow, wt.wide, cut, wt.ple_tail_n, wt.wide);
+     };
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index e58eef831..5e77b5fea 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -169,8 +169,9 @@ comptime {
+     std.debug.assert(@sizeOf(RollJob) == 40 and @sizeOf(RollJobs) == 1608);
+ }
+ 
+-/// A prompt cache mark inside a pass: the stream's position `at` and the kept state's device buffer (base 0: none).
+-pub const Mark = struct { at: usize = 0, base: u64 = 0 };
++/// A prompt cache mark inside a pass: the stream's position `at`, the kept state's device buffer (base 0: none) and the
++/// attention rows it holds before its n-gram tail (Snap.rows: `at`, or 0 for a state on the store's pages).
++pub const Mark = struct { at: usize = 0, base: u64 = 0, rows: usize = 0 };
+ pub const max_marks = 2;
+ 
+ /// TF_FLASHNEXT_VERIFY_HOST_LOGITS=1: drafted windows also copy their last row's scores to the host, as before.
+diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
+index 2280158ff..32dcc31b8 100644
+--- a/zig/src/families/flashnext/cuda_disk.zig
++++ b/zig/src/families/flashnext/cuda_disk.zig
+@@ -4,6 +4,8 @@ const cuda = @import("cuda");
+ const api = @import("engine_api");
+ const lanes = @import("lanes");
+ const snap = @import("cuda_snap.zig");
++const pages_mod = @import("cuda_pages.zig");
++const kp = @import("core").kv_prompts;
+ const rows = api.prompt_cache.rows;
+ const sh = snap.shape;
+ const Kv = @import("cuda_kv.zig").Kv;
+@@ -55,7 +57,7 @@ pub fn Kept(comptime F: type) type {
+ 
+         /// The formats of the attention rows and of the head's (null: this server does not draft) a state on disk holds:
+         /// the engine's --kv-cache, and the head cache's a stream takes whenever it fits (cuda_mtp_draft.zig headPreferred).
+-        fn formats(c: *const F.Cuda) struct { Kv, ?Kv } {
++        pub fn formats(c: *const F.Cuda) struct { Kv, ?Kv } {
+             const kv = kvOf(c.engine);
+             return .{ kv, if (c.head != null) @import("cuda_mtp_draft.zig").headPreferred(kv) else null };
+         }
+@@ -118,7 +120,12 @@ pub fn Kept(comptime F: type) type {
+         /// rows are in another format (a stream near the full window keeps them in the main one): it stays off disk.
+         fn whole(ptr: *anyopaque, saved: api.prompt_cache.Saved) bool {
+             const st: *const snap.Snap = @ptrCast(@alignCast(saved));
+-            const kv, const head_kv = formats(of(ptr));
++            return !st.paged and wholeSnap(of(ptr), st);
++        }
++
++        /// A state of this server's rows: the head's in its format if it drafts, none if not, one rank's whole heads.
++        pub fn wholeSnap(c: *const F.Cuda, st: *const snap.Snap) bool {
++            const kv, const head_kv = formats(c);
+             if (st.head != (head_kv != null) or st.rank_id != 0 or !st.heads.eql(.full) or st.kv != kv) return false;
+             return if (head_kv) |hk| st.head_kv == hk else true;
+         }
+@@ -173,6 +180,168 @@ pub fn Kept(comptime F: type) type {
+     };
+ }
+ 
++/// TF_KV_SHARE's disk tier: a kept state's attention rows (and the head's) on pool pages, the rest in a paged snapshot
++/// (Snap.paged). Its image is Kept's byte for byte, so a state either store wrote reads back into the other.
++pub fn SharedKept(comptime F: type) type {
++    return struct {
++        pub const image: rows.Image = .{ .parts = Kept(F).image.parts, .gather = gather, .blank = blank, .blank_bytes = blankBytes, .scatter = scatter, .whole = whole };
++        /// The family the disk tier reads into: states it makes (blank) and drops when a read fails.
++        pub const vtable: api.prompt_cache.Snapshots.VTable = .{ .bytes = blankBytes, .save = unsaved, .restore = unrestored, .drop = drop, .rows = &image };
++
++        fn of(ptr: *anyopaque) *F.Cuda {
++            return @ptrCast(@alignCast(ptr));
++        }
++
++        fn stateOf(saved: api.prompt_cache.Saved) *kp.PagedState {
++            return @ptrCast(@alignCast(saved));
++        }
++
++        /// The pool's pages as one stream's table would map `ids`.
++        fn pagesOf(c: *const F.Cuda, ids: []u32) Pages {
++            const pool = c.kv.pool.?;
++            const kv, const head_kv = Kept(F).formats(c);
++            return .{ .base = pool.arena.ptr, .tokens = pool.layout.page_tokens, .ids = ids, .kv = kv, .head_kv = head_kv };
++        }
++
++        fn gather(ptr: *anyopaque, saved: api.prompt_cache.Saved, ranges: []const rows.image.Range, out: []u8) anyerror!void {
++            const c = of(ptr);
++            const w = stateOf(saved);
++            try copyPaged(c.engine.driver, c.stream, @ptrCast(@alignCast(w.saved)), pagesOf(c, w.pages), ranges, out, true);
++        }
++
++        fn scatter(ptr: *anyopaque, saved: api.prompt_cache.Saved, ranges: []const rows.image.Range, in: []const u8) anyerror!void {
++            const c = of(ptr);
++            const w = stateOf(saved);
++            try copyPaged(c.engine.driver, c.stream, @ptrCast(@alignCast(w.saved)), pagesOf(c, w.pages), ranges, @constCast(in), false);
++        }
++
++        fn pageCount(c: *const F.Cuda, at: u32) !usize {
++            const tokens = c.kv.pool.?.layout.page_tokens;
++            if (at % tokens != 0) return error.SnapshotSize; // the store keeps whole pages: a state at a page edge
++            return at / tokens;
++        }
++
++        /// A paged snapshot for `at` tokens and pool pages the disk tier holds for its rows, filled by `scatter`.
++        fn blank(ptr: *anyopaque, at: u32) anyerror!api.prompt_cache.Saved {
++            const c = of(ptr);
++            const pool = &c.kv.pool.?.pool;
++            const kv, const head_kv = Kept(F).formats(c);
++            const st = try snap.prepare(c.gpa, c.engine.driver, at, .{ 0, 0 }, .full, kv, head_kv, true);
++            errdefer snap.drop(c.gpa, c.stream, st);
++            const w = try pool.gpa.create(kp.PagedState);
++            errdefer pool.gpa.destroy(w);
++            w.* = .{ .saved = st, .pages = try kp.holdBlob(pool.gpa, pool, try pageCount(c, at)) };
++            return @ptrCast(w);
++        }
++
++        fn blankBytes(ptr: *anyopaque, at: u32) u64 {
++            const c = of(ptr);
++            const kv, _ = Kept(F).formats(c);
++            const n = pageCount(c, at) catch 0;
++            return snap.bytesKv(0, .full, kv, null) + n * c.kv.pool.?.layout.pageBytes();
++        }
++
++        /// A state read back that failed: its pages back to the pool, its snapshot freed.
++        fn drop(ptr: *anyopaque, saved: api.prompt_cache.Saved) void {
++            const c = of(ptr);
++            const pool = &c.kv.pool.?.pool;
++            const w = stateOf(saved);
++            snap.drop(c.gpa, c.stream, @ptrCast(@alignCast(w.saved))); // drains: no copy into its pages is queued
++            kp.dropBlob(pool.gpa, pool, &w.pages);
++            pool.gpa.destroy(w);
++        }
++
++        /// As Kept.whole, and its rows on pages: every page of its `at` tokens.
++        fn whole(ptr: *anyopaque, saved: api.prompt_cache.Saved) bool {
++            const c = of(ptr);
++            const w = stateOf(saved);
++            const st: *const snap.Snap = @ptrCast(@alignCast(w.saved));
++            const n = pageCount(c, @intCast(st.at)) catch return false;
++            return st.paged and w.pages.len == n and Kept(F).wholeSnap(c, st);
++        }
++
++        fn unsaved(_: *anyopaque, _: ?*anyopaque, _: u32) anyerror!api.prompt_cache.Saved {
++            return error.DiskTierSaves;
++        }
++
++        fn unrestored(_: *anyopaque, _: ?*anyopaque, _: api.prompt_cache.Saved) anyerror!void {
++            return error.DiskTierRestores;
++        }
++    };
++}
++
++/// The pool pages a paged state's rows sit on, as a stream's table maps them (cuda_pages.Paged without a table).
++pub const Pages = struct {
++    base: u64,
++    tokens: usize,
++    ids: []u32,
++    kv: Kv,
++    head_kv: ?Kv,
++
++    fn paged(p: Pages, d: *const cuda.Driver) pages_mod.Paged {
++        return .{ .base = p.base, .table = .{ .d = d, .ptr = 0, .len = 0, .borrowed = true }, .ids = p.ids, .tokens = p.tokens, .own_ids = false, .kv = p.kv, .head = p.head_kv };
++    }
++};
++
++/// `ranges` of a paged state's image to `host` (out) or from it: the words, then each part where it lives, the
++/// DeltaNet pieces and the tail in `st`'s buffer and each row on its page, a page's run of a part's rows a copy.
++pub fn copyPaged(d: *const cuda.Driver, stream: cuda.Stream, st: *snap.Snap, p: Pages, ranges: []const rows.image.Range, host: []u8, out: bool) !void {
++    errdefer cuda.completion.drain(d, stream, "a failed kept-state copy did not drain");
++    if (!st.paged or p.ids.len * p.tokens != st.at) return error.BadKeptRange;
++    var list: [8 + 4 * (sh.attn + 1)]rows.image.Part = undefined;
++    var fba = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(&list));
++    var parts: std.ArrayList(rows.image.Part) = try .initCapacity(fba.allocator(), list.len);
++    try partsOfKv(p.kv, @intCast(st.at), p.head_kv, &parts, fba.allocator());
++    const pg = p.paged(d);
++    var w: Words = .{ .history = st.history, .at = st.at, .head = @intFromBool(st.head) };
++    const run_state = sh.linear * (sh.conv + sh.state); // the tail's offset in a buffer without rows
++    var o: usize = 0;
++    for (ranges) |g| {
++        var start: u64 = 0;
++        for (parts.items, 0..) |part, i| {
++            defer start += part.bytes;
++            const lo = @max(g.off, start);
++            const hi = @min(g.off + g.len, start + part.bytes);
++            if (lo >= hi) continue;
++            const h = host[o + @as(usize, @intCast(lo - g.off)) ..][0..@intCast(hi - lo)];
++            const rel = lo - start;
++            const attn = 4 * sh.attn;
++            if (i == 0) {
++                if (out) @memcpy(h, std.mem.asBytes(&w)[@intCast(rel)..][0..h.len]) else @memcpy(std.mem.asBytes(&w)[@intCast(rel)..][0..h.len], h);
++            } else if (i < 3 or i == 3 + attn) { // the conv windows, the states, the tail: the snapshot's own buffer
++                const base: u64 = if (i == 1) 0 else if (i == 2) sh.linear * sh.conv else run_state;
++                try oneCopy(d, stream, st.buf.ptr + base + rel, h, out);
++            } else {
++                const j = if (i < 3 + attn) i - 3 else i - 4 - attn;
++                const layer = if (i < 3 + attn) j % sh.attn else sh.attn;
++                const kind: pages_mod.Part = @fromBackingInt(@intCast(if (i < 3 + attn) j / sh.attn else j));
++                const per = pages_mod.rows(kind, p.tokens);
++                var at = rel;
++                var hp: usize = 0;
++                while (at < hi - start) {
++                    const r: usize = @intCast(at / part.row);
++                    const within = at % part.row;
++                    const n = @min(hi - start - at, (per - r % per) * part.row - within);
++                    try oneCopy(d, stream, pg.rowAt(layer, kind, r) + within, h[hp..][0..@intCast(n)], out);
++                    at += n;
++                    hp += @intCast(n);
++                }
++            }
++        }
++        if (g.off + g.len > start) return error.BadKeptRange;
++        o += @intCast(g.len);
++    }
++    try stream.synchronize(); // `host` is the store's staging, reused by its next piece
++    if (out) return;
++    if (w.at != st.at or w.head != @intFromBool(st.head)) return error.KeptWordsDiffer;
++    st.history = w.history;
++}
++
++fn oneCopy(d: *const cuda.Driver, stream: cuda.Stream, dev: u64, h: []u8, out: bool) !void {
++    if (out) return d.check(d.api.cuMemcpyDtoHAsync_v2(h.ptr, dev, h.len, stream.handle), "cuMemcpyDtoHAsync");
++    try d.check(d.api.cuMemcpyHtoDAsync_v2(dev, h.ptr, h.len, stream.handle), "cuMemcpyHtoDAsync");
++}
++
+ /// What a prompt pass that writes a kept state was resolved with at load: its rows, kernel forms and expert grids.
+ pub fn policyOf(c: anytype) [13]u64 {
+     const e = c.engine;
+@@ -205,6 +374,10 @@ pub fn policyOf(c: anytype) [13]u64 {
+     };
+ }
+ 
++test {
++    _ = @import("cuda_disk_share_test.zig");
++}
++
+ test "the image covers a state's device bytes once, its rows split into 256-token blocks, with and without the head" {
+     const a = std.testing.allocator;
+     for (std.enums.values(Kv)) |kv| for ([_]?Kv{ null, kv, .bf16 }) |head| for ([_]u32{ 1, 3, 256, 1000, 4137 }) |at| {
+diff --git a/zig/src/families/flashnext/cuda_disk_share_test.zig b/zig/src/families/flashnext/cuda_disk_share_test.zig
+new file mode 100644
+index 000000000..7b7ba8263
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_disk_share_test.zig
+@@ -0,0 +1,170 @@
++//! TF_KV_SHARE's disk image is Kept's byte for byte: every byte a paged state's copy reads comes from the sequence
++//! byte a copy store's state at the same position holds (recorded copies, no device memory).
++const std = @import("std");
++const cuda = @import("cuda");
++const disk = @import("cuda_disk.zig");
++const pages = @import("cuda_pages.zig");
++const prompt = @import("cuda_prompt.zig");
++const snap = @import("cuda_snap.zig");
++const wt = @import("cuda_prompt_wt.zig");
++const rows = @import("engine_api").prompt_cache.rows;
++const Kv = @import("cuda_kv.zig").Kv;
++const t = std.testing;
++
++/// A driver that hands out addresses and records each copy as (destination, source, bytes); host pointers as integers.
++const Record = struct {
++    var copies: std.ArrayList([3]u64) = .empty;
++    var next: u64 = 0xa000_0000;
++    fn alloc(out: *u64, n: usize) callconv(.c) c_int {
++        out.* = next;
++        next += n + 4096;
++        return 0;
++    }
++    fn free(_: u64) callconv(.c) c_int {
++        return 0;
++    }
++    fn add(dst: u64, src: u64, n: usize) c_int {
++        copies.append(t.allocator, .{ dst, src, n }) catch return 1;
++        return 0;
++    }
++    fn dtod(dst: u64, src: u64, n: usize, _: cuda.abi.Stream) callconv(.c) c_int {
++        return add(dst, src, n);
++    }
++    fn dtoh(dst: ?*anyopaque, src: u64, n: usize, _: cuda.abi.Stream) callconv(.c) c_int {
++        return add(@intFromPtr(dst), src, n);
++    }
++    fn htod(dst: u64, src: ?*const anyopaque, n: usize, _: cuda.abi.Stream) callconv(.c) c_int {
++        return add(dst, @intFromPtr(src), n);
++    }
++    fn wait(_: cuda.abi.Stream) callconv(.c) c_int {
++        return 0;
++    }
++    fn driver() cuda.Driver {
++        copies.clearRetainingCapacity();
++        next = 0xa000_0000;
++        var d: cuda.Driver = .{ .lib = undefined, .api = undefined };
++        d.api.cuMemAlloc_v2 = alloc;
++        d.api.cuMemFree_v2 = free;
++        d.api.cuMemcpyDtoDAsync_v2 = dtod;
++        d.api.cuMemcpyDtoHAsync_v2 = dtoh;
++        d.api.cuMemcpyHtoDAsync_v2 = htod;
++        d.api.cuStreamSynchronize = wait;
++        d.api.cuCtxSynchronize = wait2;
++        return d;
++    }
++    fn wait2() callconv(.c) c_int {
++        return 0;
++    }
++    /// Where byte `addr` of a buffer that `list`'s copies filled came from (null: no copy wrote it).
++    fn source(list: []const [3]u64, addr: u64) ?u64 {
++        for (list) |c| if (addr >= c[0] and addr < c[0] + c[2]) return c[1] + (addr - c[0]);
++        return null;
++    }
++};
++
++/// A sequence of 4 shuffled 64-token pages (256 tokens) and its own DeltaNet buffers, as views only.
++const Fixture = struct {
++    conv: [wt.linear_n]cuda.DeviceBuffer,
++    states: [wt.linear_n]cuda.DeviceBuffer,
++    kv: [4][wt.attn_n]cuda.DeviceBuffer,
++    ids: [4]u32 = .{ 7, 2, 11, 0 },
++    format: Kv,
++
++    const base = 0x4000_0000;
++
++    fn seq(f: *Fixture, d: *const cuda.Driver) prompt.Seq {
++        for (&f.conv, &f.states, 0..) |*cv, *st, i| {
++            cv.* = .{ .d = d, .ptr = 0x10000 + i * 0x100000, .len = 0, .borrowed = true };
++            st.* = .{ .d = d, .ptr = 0x2000_0000 + i * 0x400000, .len = 0, .borrowed = true };
++        }
++        const p = f.paged(d);
++        for (std.enums.values(pages.Part), 0..) |part, i| for (&f.kv[i], 0..) |*v, layer| {
++            v.* = .{ .d = d, .ptr = p.at(layer, part), .len = 0, .borrowed = true };
++        };
++        return .{ .conv = &f.conv, .state = &f.states, .kc = &f.kv[0], .vc = &f.kv[1], .ikc = &f.kv[2], .pooled = &f.kv[3], .paged = p, .tail = .{ .d = d, .ptr = 0x9000_0000, .len = 0, .borrowed = true }, .history = .{ 5, 9 }, .fed = 256, .logits = &.{}, .cap = 300, .kv = f.format };
++    }
++    fn paged(f: *Fixture, d: *const cuda.Driver) pages.Paged {
++        return .{ .base = base, .table = .{ .d = d, .ptr = 0x5000, .len = 0, .borrowed = true }, .ids = &f.ids, .tokens = 64, .own_ids = false, .kv = f.format };
++    }
++};
++
++test "TF_KV_SHARE disk image: a paged state's every image byte is the byte a copy store's state at 256 holds" {
++    for ([_]Kv{ .bf16, .fp8, .nvfp4 }) |kv| try sameImage(kv);
++}
++
++fn sameImage(kv: Kv) !void {
++    const a = t.allocator;
++    defer {
++        Record.copies.deinit(a);
++        Record.copies = .empty;
++    }
++    var d = Record.driver();
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    var f: Fixture = .{ .conv = undefined, .states = undefined, .kv = undefined, .format = kv };
++    var seq = f.seq(&d);
++    const full = try snap.save(a, &d, stream, &seq, null);
++    defer snap.drop(a, stream, full);
++    const copied = try a.dupe([3]u64, Record.copies.items); // the copy store's state: its buffer from the sequence
++    defer a.free(copied);
++    Record.copies.clearRetainingCapacity();
++    const paged = try snap.saveAs(a, &d, stream, &seq, null, true);
++    defer snap.drop(a, stream, paged);
++    const own = try a.dupe([3]u64, Record.copies.items); // the paged state's buffer: the DeltaNet pieces and the tail
++    defer a.free(own);
++    // the image's ranges past the words: a conv window's start, the conv and state seam, every row part, the tail
++    var parts: std.ArrayList(rows.image.Part) = .empty;
++    defer parts.deinit(a);
++    try disk.partsOfKv(kv, 256, null, &parts, a);
++    const conv = parts.items[1].bytes;
++    const rows_at = 32 + conv + parts.items[2].bytes;
++    var rows_len: u64 = 0;
++    for (parts.items[3 .. 3 + 4 * wt.attn_n]) |p| rows_len += p.bytes;
++    const tail = parts.items[3 + 4 * wt.attn_n].bytes;
++    const ranges = [_]rows.image.Range{ .{ .off = 32, .len = 4096 }, .{ .off = 32 + conv - 4096, .len = 8192 }, .{ .off = rows_at, .len = rows_len }, .{ .off = rows_at + rows_len, .len = tail } };
++    const host = try a.alloc(u8, @intCast(rows.image.total(&ranges)));
++    defer a.free(host);
++    Record.copies.clearRetainingCapacity();
++    try disk.copyPaged(&d, stream, paged, .{ .base = Fixture.base, .tokens = 64, .ids = &f.ids, .kv = kv, .head_kv = null }, &ranges, host, true);
++    // each copy out: its host bytes' image offsets, through the copy store's buffer, name the sequence bytes it read
++    var checked: u64 = 0;
++    for (Record.copies.items) |c| {
++        const h = c[0] - @intFromPtr(host.ptr);
++        var image_off: u64 = undefined;
++        var o: u64 = 0;
++        for (ranges) |g| {
++            if (h >= o and h < o + g.len) image_off = g.off + (h - o);
++            o += g.len;
++        }
++        for ([_]u64{ 0, c[2] - 1 }) |k| {
++            const want = Record.source(copied, full.buf.ptr + image_off + k - 32).?;
++            const read = c[1] + k;
++            const got = if (read >= paged.buf.ptr and read < paged.buf.ptr + paged.buf.len) Record.source(own, read).? else read;
++            try t.expectEqual(want, got);
++        }
++        checked += c[2];
++    }
++    try t.expectEqual(rows.image.total(&ranges), checked); // every byte of the ranges came from one copy
++}
++
++test "TF_KV_SHARE disk image: a state off its pages, or a range past its image, is refused before any copy" {
++    const a = t.allocator;
++    defer {
++        Record.copies.deinit(a);
++        Record.copies = .empty;
++    }
++    var d = Record.driver();
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    var f: Fixture = .{ .conv = undefined, .states = undefined, .kv = undefined, .format = .bf16 };
++    var seq = f.seq(&d);
++    const paged = try snap.saveAs(a, &d, stream, &seq, null, true);
++    defer snap.drop(a, stream, paged);
++    var host: [64]u8 = undefined;
++    const p: disk.Pages = .{ .base = Fixture.base, .tokens = 64, .ids = f.ids[0..3], .kv = .bf16, .head_kv = null };
++    Record.copies.clearRetainingCapacity();
++    try t.expectError(error.BadKeptRange, disk.copyPaged(&d, stream, paged, p, &.{.{ .off = 0, .len = 64 }}, &host, true)); // 3 pages for 256 tokens
++    try t.expectEqual(@as(usize, 0), Record.copies.items.len);
++    var whole = p;
++    whole.ids = &f.ids;
++    const end = 32 + snap.bytesKv(256, .full, .bf16, null);
++    try t.expectError(error.BadKeptRange, disk.copyPaged(&d, stream, paged, whole, &.{.{ .off = end - 32, .len = 64 }}, &host, true));
++}
+diff --git a/zig/src/families/flashnext/cuda_kv_lanes.zig b/zig/src/families/flashnext/cuda_kv_lanes.zig
+index 909ee9401..32116ea42 100644
+--- a/zig/src/families/flashnext/cuda_kv_lanes.zig
++++ b/zig/src/families/flashnext/cuda_kv_lanes.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const kv = @import("core").kv_pool;
++const kp = @import("core").kv_prompts;
+ const prompt = @import("cuda_prompt.zig");
+ const pages = @import("cuda_pages.zig");
+ const mtp = @import("cuda_mtp.zig");
+@@ -29,6 +30,13 @@ pub fn pagedOnly() bool {
+     return std.mem.eql(u8, v, "1");
+ }
+ 
++/// TF_FLASHNEXT_ENGINE_PAGED=1: the engine's own stream a pool lane too, no window set aside for it, its bytes the
++/// pool's pages (Qwen's TF_QWEN_KV_PAGES_ALL); every stream on pages.
++pub fn enginePaged() bool {
++    const v = @import("core").profile.get(.TF_FLASHNEXT_ENGINE_PAGED) orelse return false;
++    return std.mem.eql(u8, v, "1");
++}
++
+ /// Pages a stream maps at most: a full window and one more drafted window.
+ fn mostPages(capacity: usize, tokens: usize) usize {
+     return (capacity + window_rows + tokens - 1) / tokens;
+@@ -59,6 +67,13 @@ pub fn layout(format: Format, capacity: usize, tokens: usize, head: ?Head, extra
+     return .{ .fixed_bytes = mostPages(capacity, tokens) * 4 + extra, .token_bytes = pages.pageBytesOf(format, tokens, head_kv) / tokens, .page_tokens = @intCast(tokens), .snap_bytes = snap.bytesKv(0, .full, format, head_kv), .run_bytes = run };
+ }
+ 
++/// TF_KV_SHARE: whether a lane's pass keeps states. A page holds the MTP head's rows beside the model's, so with the head
++/// loaded only a drafting lane keeps: one without drafts leaves the head's rows on its pages unwritten, and a drafting
++/// stream adopting those pages would draft from them. Any lane adopts.
++pub fn keepsStates(head: bool, drafting: bool) bool {
++    return !head or drafting;
++}
++
+ /// Where a stream's caches came from: no pool, the one stream on its own caches beside a pool, or a pool lane.
+ pub const From = enum { none, own, pool };
+ 
+@@ -69,6 +84,8 @@ pub const State = struct {
+     head: ?Head = null,
+     paged_only: bool = false,
+     own_busy: bool = false,
++    /// TF_KV_SHARE: the store keeping prompts as the pool's pages (native/cuda_prompt_pages.zig); every stream on pages.
++    prompts: ?kp.Prompts = null,
+ 
+     pub fn choose(s: *const State) From {
+         if (s.pool == null) return .none;
+@@ -187,13 +204,8 @@ pub const Pool = struct {
+ 
+     /// A free lane's cleared cache (a copy) with `cap` rows' pages and its run; LaneMemory: not now.
+     pub fn open(p: *Pool, cap: usize) !prompt.Seq {
+-        if (cap > p.capacity + window_rows) return error.PromptTooLong;
+-        const x = for (p.lanes) |*x| {
+-            if (!x.used) break x;
+-        } else return error.LaneMemory;
++        const x, const n = try p.idleLane(cap);
+         const k = p.layout.runPages();
+-        const n = p.layout.pages(cap);
+-        if (n > mostPages(p.capacity, p.layout.page_tokens)) return error.PromptTooLong;
+         try p.pool.promise(&x.lease, n + k);
+         errdefer p.pool.finish(&x.lease);
+         // the run first: pages fill from the bottom, runs from the top; a fragmented pool waits (LaneMemory)
+@@ -201,15 +213,77 @@ pub const Pool = struct {
+         errdefer p.pool.releaseRun(run, k);
+         errdefer cuda.completion.drain(p.e.driver, p.e.stream.*, "flashnext: a failed lane open did not drain");
+         var up: Upload = .{ .p = p, .table = x.seq.paged.?.table };
+-        try p.pool.cover(&x.lease, n, .{ .ctx = &up, .write = Upload.write });
++        try p.pool.cover(&x.lease, n, up.kvTable());
+         x.seq.paged.?.ids = x.lease.ids.items;
++        try p.ready(x, run, cap);
++        return x.seq;
++    }
++
++    /// TF_KV_SHARE: a free lane's cleared cache (a copy) with its run alone, its states mapped for a kept state's
++    /// restore; `cover` adds its pages once the store says which it adopts. LaneMemory: not now.
++    pub fn openRun(p: *Pool, cap: usize) !prompt.Seq {
++        const x, _ = try p.idleLane(cap);
++        const k = p.layout.runPages();
++        try p.pool.promise(&x.lease, k);
++        errdefer p.pool.finish(&x.lease);
++        const run = p.pool.claimRun(&x.lease, k) orelse return error.LaneMemory;
++        errdefer p.pool.releaseRun(run, k);
++        errdefer cuda.completion.drain(p.e.driver, p.e.stream.*, "flashnext: a failed lane open did not drain");
++        try p.ready(x, run, cap);
++        return x.seq;
++    }
++
++    /// TF_KV_SHARE: the pages of `seq`'s `cap` rows, the store's `adopt` first (held for it, released on a failure) and
++    /// only the rest promised; `seq`'s table ids refreshed. The lane's `close` gives them back.
++    pub fn cover(p: *Pool, seq: *prompt.Seq, cap: usize, adopt: []const u32) !void {
++        const x = p.laneOf(seq) orelse {
++            for (adopt) |id| p.pool.release(id);
++            return error.UnknownStream;
++        };
++        const n = p.layout.pages(cap);
++        if (adopt.len > n) {
++            for (adopt) |id| p.pool.release(id);
++            return error.PromptTooLong;
++        }
++        p.pool.promise(&x.lease, n - adopt.len) catch |e| {
++            for (adopt) |id| p.pool.release(id);
++            return e;
++        };
++        try p.pool.adopt(&x.lease, adopt); // releases them again if it fails
++        var up: Upload = .{ .p = p, .table = x.seq.paged.?.table };
++        if (adopt.len > 0) try Upload.write(&up, x.lease.ids.items, 0);
++        try p.pool.cover(&x.lease, n, up.kvTable());
++        x.seq.paged.?.ids = x.lease.ids.items;
++        seq.paged.?.ids = x.lease.ids.items;
++    }
++
++    /// TF_KV_SHARE: at mark `at` the store takes `seq`'s pages below it and its state; pages it held already replace
++    /// the lane's (the same tokens' rows). True: the store holds every page below `at`.
++    pub fn keep(p: *Pool, prompts: kp.Prompts, seq: *const prompt.Seq, key: []const u32, at: usize, owner: *anyopaque) !bool {
++        const x = p.laneOf(seq) orelse return error.UnknownStream;
++        var up: Upload = .{ .p = p, .table = x.seq.paged.?.table };
++        return prompts.keepPages(p.gpa, &p.pool, &x.lease, key, at, owner, p.layout.page_tokens, up.kvTable());
++    }
++
++    /// A free lane and the pages `cap` rows take; PromptTooLong past the window, LaneMemory with every lane busy.
++    fn idleLane(p: *Pool, cap: usize) !struct { *Lane, usize } {
++        if (cap > p.capacity + window_rows) return error.PromptTooLong;
++        const x = for (p.lanes) |*x| {
++            if (!x.used) break x;
++        } else return error.LaneMemory;
++        const n = p.layout.pages(cap);
++        if (n > mostPages(p.capacity, p.layout.page_tokens)) return error.PromptTooLong;
++        return .{ x, n };
++    }
++
++    /// The lane's states mapped from run `run` and cleared for `cap` rows; the lane is taken.
++    fn ready(p: *Pool, x: *Lane, run: u32, cap: usize) !void {
+         x.run = run;
+         try p.mapStates(&x.seq);
+         try p.e.clearSeq(&x.seq, cap);
+         // a new generation each open: every lane's caches share the arena's address, so the graph keys need it
+         x.seq.gen = @import("cuda_window_graph.zig").nextGen();
+         x.used = true;
+-        return x.seq;
+     }
+ 
+     fn runBase(p: *const Pool, x: *const Lane) u64 {
+@@ -267,6 +341,10 @@ pub const Pool = struct {
+         p: *Pool,
+         table: cuda.DeviceBuffer,
+ 
++        fn kvTable(u: *Upload) kv.Table {
++            return .{ .ctx = u, .write = write };
++        }
++
+         fn write(ctx: *anyopaque, ids: []const u32, from: usize) anyerror!void {
+             const u: *Upload = @ptrCast(@alignCast(ctx));
+             errdefer cuda.completion.drain(u.p.e.driver, u.p.e.stream.*, "flashnext: a failed table upload did not drain");
+@@ -335,4 +413,5 @@ test "a stream's pages: its rows and a drafted window, no more than a full windo
+ test {
+     _ = @import("cuda_kv_init_test.zig");
+     _ = @import("cuda_kv_lifetime_test.zig");
++    _ = @import("cuda_kv_share_test.zig");
+ }
+diff --git a/zig/src/families/flashnext/cuda_kv_share_test.zig b/zig/src/families/flashnext/cuda_kv_share_test.zig
+new file mode 100644
+index 000000000..a93640809
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_kv_share_test.zig
+@@ -0,0 +1,73 @@
++//! TF_KV_SHARE on the real pool lanes: a run first, the store's pages adopted, only the rest promised.
++const std = @import("std");
++const cuda = @import("cuda");
++const pages = @import("cuda_kv_lanes.zig");
++const E = @import("cuda_prompt.zig").Engine;
++const D = cuda.paging_test_device.Device;
++const t = std.testing;
++
++var queue: cuda.Stream = undefined;
++fn engine(d: *cuda.Driver) E {
++    var e: E = undefined;
++    e.driver = d;
++    queue = .{ .d = d, .handle = D.stream };
++    e.stream = &queue;
++    e.eos = 0;
++    e.kv = .bf16;
++    e.round_graph = .{};
++    return e;
++}
++
++test "TF_KV_SHARE: a follower adopts the store's pages at the head of its table, promises the rest, and writes only past them" {
++    var d = D.driver();
++    var e = engine(&d);
++    const l = pages.layout(.bf16, 64, 16, null, 0);
++    const p = try pages.Pool.init(t.allocator, &e, l, 64, null, 2, 2 * l.runPages() + 16);
++    defer p.deinit();
++    var leader = try p.openRun(40);
++    try t.expectEqual(@as(usize, 0), leader.paged.?.ids.len); // the run alone until the store's plan is known
++    try p.cover(&leader, 40, &.{});
++    try t.expectEqual(l.pages(40), leader.paged.?.ids.len);
++    // the store keeps the leader's first two pages (its tree's hold), then a follower's plan takes them (one more)
++    const kept = [2]u32{ leader.paged.?.ids[0], leader.paged.?.ids[1] };
++    for (kept) |id| p.pool.retain(id);
++    var follower = try p.openRun(40);
++    for (kept) |id| p.pool.retain(id);
++    const free = p.pool.available();
++    try p.cover(&follower, 40, &kept);
++    try t.expectEqualSlices(u32, &kept, follower.paged.?.ids[0..2]);
++    try t.expectEqual(free - (l.pages(40) - kept.len), p.pool.available());
++    try t.expectEqual(@as(u32, 3), p.pool.holders(kept[0])); // the leader, the store and the follower
++    for (follower.paged.?.ids[2..]) |id| try t.expect(std.mem.indexOfScalar(u32, leader.paged.?.ids, id) == null);
++    try t.expect(p.close(&leader));
++    try t.expect(p.close(&follower));
++    for (kept) |id| try t.expectEqual(@as(u32, 1), p.pool.holders(id)); // the store's alone now
++    for (kept) |id| p.pool.release(id);
++    try t.expect(p.pool.idle());
++}
++
++test "TF_KV_SHARE: a follower whose own pages don't fit gives the adopted ones back and its lane closes clean" {
++    var d = D.driver();
++    var e = engine(&d);
++    const l = pages.layout(.bf16, 64, 16, null, 0);
++    const p = try pages.Pool.init(t.allocator, &e, l, 64, null, 2, 2 * l.runPages() + 3);
++    defer p.deinit();
++    var leader = try p.openRun(40);
++    try p.cover(&leader, 40, &.{});
++    const kept = [1]u32{leader.paged.?.ids[0]};
++    p.pool.retain(kept[0]);
++    var follower = try p.openRun(40);
++    p.pool.retain(kept[0]);
++    try t.expectError(error.LaneMemory, p.cover(&follower, 40, &kept)); // 2 more pages, none free
++    try t.expectEqual(@as(u32, 2), p.pool.holders(kept[0]));
++    try t.expect(p.close(&follower));
++    try t.expect(p.close(&leader));
++    p.pool.release(kept[0]);
++    try t.expect(p.pool.idle());
++}
++
++test "TF_KV_SHARE: with the MTP head loaded only a drafting lane keeps states; any lane keeps without the head" {
++    try t.expect(pages.keepsStates(true, true));
++    try t.expect(!pages.keepsStates(true, false)); // its pages' head rows were never written
++    try t.expect(pages.keepsStates(false, false));
++}
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 9d02c6136..4958ce6bd 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -15,6 +15,7 @@ const slide_mod = @import("cuda_slide.zig");
+ const train = @import("cuda_train.zig");
+ const bytes = @import("cuda_lanes_bytes.zig");
+ const kvl = @import("cuda_kv_lanes.zig");
++const kv_prompts = @import("core").kv_prompts;
+ const be = lanes.backend;
+ const ring = 1024;
+ /// Streams a round takes at most (a round with more live streams takes them in turns).
+@@ -39,13 +40,26 @@ pub fn Namespace(comptime Tri: type) type {
+         pub const snap_restore = snaps.restore;
+         pub const snap_drop = snaps.drop;
+         pub const kept_disk = @import("cuda_disk.zig").Kept(@This()); // their disk image, as qwen3_5 declares its own
++        pub const share_disk = @import("cuda_disk.zig").SharedKept(@This()); // TF_KV_SHARE's: rows on the pool's pages
+         /// TF_FLASHNEXT_KV_PAGES: the pool's lanes, the pages of a request's rows and a drafted window (kvl).
+         pub const window_rows = kvl.window_rows;
+         pub fn attach(p: *anyopaque, streams: u32, count: usize) !void {
+             const own = of(p);
+-            own.kv.pool = try kvl.Pool.init(own.gpa, own.engine, own.kv.layout.?, own.context, own.kv.head, streams, count);
+-            own.kv.paged_only = kvl.pagedOnly() and streams > 0;
++            const engine_paged = kvl.enginePaged(); // the engine's own stream a lane beside the `streams` more
++            own.kv.pool = try kvl.Pool.init(own.gpa, own.engine, own.kv.layout.?, own.context, own.kv.head, if (engine_paged) streams + 1 else streams, count);
++            // TF_KV_SHARE keeps prompts as the pool's pages: no stream on caches of its own
++            own.kv.paged_only = engine_paged or ((kvl.pagedOnly() or try kv_prompts.sharing() > 0) and streams > 0);
+         }
++        /// TF_KV_SHARE: the pool the shared store keeps prompts in (null: no stream on pages).
++        pub fn share_pool(p: *anyopaque) ?*@import("core").kv_pool.Pool {
++            const x = of(p).kv.pool orelse return null;
++            return if (of(p).kv.paged_only) &x.pool else null;
++        }
++        pub fn share_attach(p: *anyopaque, prompts: ?kv_prompts.Prompts) void {
++            of(p).kv.prompts = prompts;
++        }
++        /// TF_KV_SHARE: a kept state's DeltaNet states take the plan's slot (the layout's snap_bytes), its rows pages.
++        pub const share_kept_ppm: u32 = 0;
+         pub fn fits(p: *anyopaque, rows: u32, max_tokens: u32) bool {
+             return of(p).kv.fits(rows, max_tokens);
+         }
+@@ -98,6 +112,8 @@ pub fn Namespace(comptime Tri: type) type {
+             follow: ?*const fn (*anyopaque) anyerror!void = null,
+             /// TF_FLASHNEXT_KV_PAGES: the streams beside the first take pages of one pool (null: their own caches).
+             layout: ?@import("core").kv_pool.Layout = null,
++            /// TF_FLASHNEXT_ENGINE_PAGED: the first takes them too, its window planned as pages (free_streams 1).
++            engine_paged: bool = false,
+             identities: bool = false, // TENSORFOLD_IDENTITIES loaded: a request may name one
+             /// The startup line's name for the attention caches when not bf16 (null: cuda.zig's own words).
+             kv_caches: ?[]const u8 = null,
+@@ -153,6 +169,11 @@ pub fn Namespace(comptime Tri: type) type {
+             part_draft: ?cuda.DeviceBuffer = null,
+             /// Kept states its current prompt chunk fills on the way, until the cache takes them
+             prepared: [prompt.batch.max_marks]?*snap.Snap = .{ null, null },
++            /// TF_KV_SHARE: the store's plan for its pass (owned), whether it keeps there (kvl.keepsStates) or only
++            /// tells the host it passed, and how many states it kept.
++            marks: []const u32 = &.{},
++            keeps: bool = false,
++            kept: u32 = 0,
+         };
+ 
+         const Parts = @import("cuda_lane_parts.zig").Parts;
+@@ -300,10 +321,12 @@ pub fn Namespace(comptime Tri: type) type {
+                 // a window's rows past the reply's last token (its drafts) still need cache slots
+                 const cap = @min(ids.len + s.max_new + (if (drafting) mtp.max_rows else 0), prompt.max_tokens);
+                 const from = self.kv.choose();
++                // TF_KV_SHARE: the lane's run first, its pages once the store's plan says which it adopts
++                const shared = self.ranks == null and from == .pool and self.kv.prompts != null;
+                 // a contiguous lane's fixed-size buffers from the parts kept from an earlier stream
+                 var part_seq: ?cuda.DeviceBuffer = null;
+                 if (self.parts.on and self.ranks == null and from != .pool) part_seq = Parts.take(&self.parts.seqs, self.engine.driver, seq_parts.seqPartsBytes(self.engine.heads)) catch null;
+-                gop.value_ptr.* = .{ .seq = (if (self.ranks) |r| r.create(cap) else if (from == .pool) self.kv.pool.?.open(cap) else if (part_seq) |b| seq_parts.newSeqIn(self.engine, cap, b) else self.engine.newSeq(cap)) catch |err| {
++                gop.value_ptr.* = .{ .seq = (if (self.ranks) |r| r.create(cap) else if (shared) self.kv.pool.?.openRun(cap) else if (from == .pool) self.kv.pool.?.open(cap) else if (part_seq) |b| seq_parts.newSeqIn(self.engine, cap, b) else self.engine.newSeq(cap)) catch |err| {
+                     if (part_seq) |b| Parts.give(&self.parts.seqs, self.gpa, b);
+                     self.lanes.removeByPtr(gop.key_ptr);
+                     return err;
+@@ -331,6 +354,10 @@ pub fn Namespace(comptime Tri: type) type {
+                 }
+ 
+                 s.cached = 0;
++                if (shared) {
++                    try self.share(s, l, cap);
++                    return l;
++                }
+                 const saved = s.reuse.saved orelse return l;
+                 const kept: *snap.Snap = @ptrCast(@alignCast(saved));
+                 if (kept.at != s.reuse.at or kept.at == 0 or kept.at >= ids.len) {
+@@ -344,6 +371,30 @@ pub fn Namespace(comptime Tri: type) type {
+                 }
+                 return l;
+             }
++            /// TF_KV_SHARE: the store's plan for the stream (its deepest kept state restored into the lane, its pages
++            /// adopted), then the rest of the lane's `cap` rows' pages.
++            fn share(self: *Cuda, s: *lanes.Stream, l: *Lane, cap: usize) !void {
++                const pool = self.kv.pool.?;
++                var adopt: std.ArrayList(u32) = .empty;
++                defer adopt.deinit(self.gpa);
++                const key = if (kv_prompts.cacheable(s)) kv_prompts.cacheKey(s) else null;
++                if (key) |k| {
++                    const got = try self.kv.prompts.?.plan(self.gpa, &pool.pool, k, s.history_len, s.shared_prefixes, @ptrCast(s), &adopt);
++                    if (got.from != l.seq.fed) { // the store's resume and the lane's restore disagree
++                        for (adopt.items) |id| pool.pool.release(id);
++                        self.gpa.free(got.marks);
++                        return error.KeptStateMismatch;
++                    }
++                    l.marks = got.marks;
++                    l.keeps = kvl.keepsStates(self.head != null, l.draft != null);
++                    if (got.from > 0) {
++                        l.filled = got.from;
++                        s.cached = got.from;
++                    }
++                }
++                try pool.cover(&l.seq, cap, adopt.items);
++            }
++
+             /// One prompt chunk, rows picked as it starts, cut at a mark it cannot keep on the way; true once the last.
+             fn step(self: *Cuda, s: *lanes.Stream, l: *Lane, _: u32) !bool {
+                 const ids = s.prompt();
+@@ -365,6 +416,13 @@ pub fn Namespace(comptime Tri: type) type {
+                 } else try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true, .marks = marks });
+                 l.filled = if (last) null else cut.stop;
+                 if (cut.kept > 0) try snaps.handOver(self, s, l, marks[0..cut.kept]);
++                if (self.kv.prompts) |pr| {
++                    if (l.keeps and !last and std.mem.indexOfScalar(u32, l.marks, @intCast(cut.stop)) != null) snaps.keep(self, s, l, cut.stop);
++                    // the host's prefix wait: the pass stands past these marks, kept or not
++                    if (s.reuse.hook) |k| for (l.marks) |m| if (m > at and m <= cut.stop) k.at(k.ptr, s, m);
++                    if (last and kv_prompts.cacheable(s)) pr.report(ids.len, s.cached, l.kept);
++                    return last;
++                }
+                 if (!last and std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(cut.stop)) != null) if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(cut.stop));
+                 return last;
+             }
+@@ -410,6 +468,8 @@ pub fn Namespace(comptime Tri: type) type {
+         fn dropLane(self: *Cuda, l: *Lane) void {
+             cuda.completion.drain(self.engine.driver, self.stream, "flashnext: a failed or closed lane did not drain");
+             snaps.dropPrepared(self, l);
++            self.gpa.free(l.marks);
++            l.marks = &.{};
+             if (l.draft) |*d| d.deinit();
+             if (self.ranks) |r| r.drop(&l.seq) else if (!self.kv.close(l.from, &l.seq)) l.seq.deinit(self.gpa);
+             // the blocks after both: a state / spare swap may have left views of each in the other
+@@ -596,12 +656,12 @@ pub fn Namespace(comptime Tri: type) type {
+             _ = @import("cuda_score.zig").CapabilityCases(Cuda);
+         }
+ 
+-        test "a bad TF_FLASHNEXT_CHUNK, _CHUNK_SOLO, TF_FLASHNEXT_LOAD_THREADS, _HEAD_KV or _KV4 is refused at load before the loader takes a stream, a module or a buffer" {
++        test "a bad TF_FLASHNEXT_CHUNK, _CHUNK_SOLO, TF_FLASHNEXT_LOAD_THREADS, _HEAD_KV or _KV4, or TF_KV_SHARE without pages, is refused at load before the loader takes a stream, a module or a buffer" {
+             const env = @import("sys").env;
+             // every driver entry point undefined: the refusal must come before the first call
+             var driver: cuda.Driver = undefined;
+             const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
+-            for ([_]struct { [*:0]const u8, [*:0]const u8, anyerror }{ .{ "TF_FLASHNEXT_CHUNK", "0", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK", "16385", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK", "4k", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK_SOLO", "1024", error.BadChunk }, .{ "TF_FLASHNEXT_LOAD_THREADS", "0", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "33", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "8x", error.BadLoadThreads }, .{ "TF_FLASHNEXT_HEAD_KV", "fp16", error.BadHeadKv }, .{ "TF_FLASHNEXT_KV4", "values", error.BadKv4 } }) |bad| {
++            for ([_]struct { [*:0]const u8, [*:0]const u8, anyerror }{ .{ "TF_FLASHNEXT_CHUNK", "0", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK", "16385", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK", "4k", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK_SOLO", "1024", error.BadChunk }, .{ "TF_FLASHNEXT_LOAD_THREADS", "0", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "33", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "8x", error.BadLoadThreads }, .{ "TF_FLASHNEXT_HEAD_KV", "fp16", error.BadHeadKv }, .{ "TF_FLASHNEXT_KV4", "values", error.BadKv4 }, .{ "TF_KV_SHARE", "4", error.FlashNextShareNeedsPages }, .{ "TF_KV_SHARE", "on", error.BadKvShare } }) |bad| {
+                 _ = env.setenv(bad[0], bad[1], 1);
+                 defer _ = env.unsetenv(bad[0]);
+                 try std.testing.expectError(bad[2], open(std.testing.allocator, std.testing.io, &ctx, "no-such-checkpoint", null, .{ .context = 4096, .drafts = true }));
+diff --git a/zig/src/families/flashnext/cuda_lanes_explain.zig b/zig/src/families/flashnext/cuda_lanes_explain.zig
+index 0996e43d0..44f58f4c4 100644
+--- a/zig/src/families/flashnext/cuda_lanes_explain.zig
++++ b/zig/src/families/flashnext/cuda_lanes_explain.zig
+@@ -7,6 +7,7 @@ pub fn open(err: anyerror) ?[]const u8 {
+         error.FlashNextRanksNeedModelopt => "--tp 2 splits Flash Next's ModelOpt checkpoints only; serve this MLX checkpoint on one GPU, without --tp",
+         error.FlashNextRanksOnCapturedGlue => "--tp 2 runs Flash Next's own glue, not a captured set: set TENSORFOLD_CUDA_KERNELS=native, or serve on one GPU",
+         error.BadFlashNextKvPages, error.BadFlashNextPageTest, error.FlashNextPagesUnsupported, error.UnsupportedCheckpoint => explain(err),
++        error.FlashNextShareRanks, error.FlashNextShareNeedsPages, error.BadKvShare => explain(err),
+         error.UnsupportedLearningFormat, error.TrainingOnCapturedGlue, error.Fp8KvUnsupported, error.BadHeadKv, error.BadKv4 => explain(err),
+         error.IdentitiesNeedOneRank, error.IdentitiesMalformed, error.IdentitiesDuplicate, error.IdentitiesTooMany => explain(err),
+         error.AblateDirectionsShape, error.AblateDirectionsNotOrthonormal => explain(err),
+@@ -24,6 +25,9 @@ pub fn explain(err: anyerror) ?[]const u8 {
+         error.OutOfDeviceMemory => "the GPU had no memory left for this request's caches: retry once another request ends",
+         error.BadFlashNextKvPages, error.BadFlashNextPageTest => "TF_FLASHNEXT_KV_PAGES and _PAGE_TEST take positions a page, a multiple of 4",
+         error.FlashNextPagesUnsupported => "TF_FLASHNEXT_KV_PAGES needs one rank, our own glue and no --slide: unset it",
++        error.FlashNextShareRanks => "TF_KV_SHARE keeps Flash Next's prompts as one GPU's pool pages, and --tp 2 splits each stream over two ranks: serve without --tp, or unset TF_KV_SHARE",
++        error.FlashNextShareNeedsPages => "TF_KV_SHARE keeps Flash Next's prompts as the pool's pages: set TF_FLASHNEXT_KV_PAGES (256), or unset TF_KV_SHARE",
++        error.BadKvShare => "TF_KV_SHARE takes a nonnegative count of kept prompt states (0 or unset: the copy cache)",
+         error.UnsupportedCheckpoint => "the checkpoint differs from the supported Flash Next CUDA layout; the log names its config field",
+         error.BadDenseSplit => "TF_FLASHNEXT_SPLIT_DENSE takes 1 (split the BF16 dense projections at --tp 2, the default) or 0",
+         error.DecodeGraphWithDenseSplit => "TF_FLASHNEXT_DECODE_GRAPH is not qualified with the dense split: unset it or set TF_FLASHNEXT_SPLIT_DENSE=0",
+@@ -45,7 +49,7 @@ pub fn explain(err: anyerror) ?[]const u8 {
+ 
+ test "--tp refusals at load are worded, and a request's words stay out of a load's" {
+     const t = @import("std").testing;
+-    for ([_]anyerror{ error.FlashNextRanksOverTwo, error.FlashNextRanksNeedModelopt, error.FlashNextRanksOnCapturedGlue }) |e|
++    for ([_]anyerror{ error.FlashNextRanksOverTwo, error.FlashNextRanksNeedModelopt, error.FlashNextRanksOnCapturedGlue, error.FlashNextShareRanks, error.FlashNextShareNeedsPages, error.BadKvShare }) |e|
+         try t.expect(open(e) != null);
+     try t.expectEqualStrings(explain(error.UnsupportedLearningFormat).?, open(error.UnsupportedLearningFormat).?);
+     try t.expectEqualStrings(explain(error.Fp8KvUnsupported).?, open(error.Fp8KvUnsupported).?);
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 921156d39..98f4f1ceb 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -25,6 +25,13 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     // the caches' format (TF_FLASHNEXT_KV4: NVFP4 rows beside --kv-cache fp8) and the MTP head's (TF_FLASHNEXT_HEAD_KV), likewise
+     const kv = try @import("cuda_kv.zig").mainFor(o.kv8, if (std.c.getenv("TF_FLASHNEXT_KV4")) |v| std.mem.span(v) else null);
+     _ = try @import("cuda_mtp_draft.zig").headSetting(kv);
++    const page_tokens = try @import("cuda_kv_lanes.zig").paging();
++    // TF_KV_SHARE keeps prompts as the pool's pages, which one rank's streams map (a rank keeps no store)
++    if (try @import("core").kv_prompts.sharing() > 0) {
++        if (o.tp != 1) return error.FlashNextShareRanks;
++        if (page_tokens == 0) return error.FlashNextShareNeedsPages;
++    }
++    if (page_tokens > 0 and (o.tp != 1 or o.slide or captured != null)) return error.FlashNextPagesUnsupported;
+     const mode = try config.mode(gpa, io, dir);
+     if (o.tp != 1 and mode != .modelopt) return error.FlashNextRanksNeedModelopt;
+     if (o.tp != 1 and captured != null) return error.FlashNextRanksOnCapturedGlue;
+@@ -32,8 +39,6 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     if (@import("cuda_round_graph.zig").enabled() and try @import("cuda_dense_split.zig").appliesDir(gpa, io, dir, o.tp)) return error.DecodeGraphWithDenseSplit;
+     if (o.slide and (mode != .affine or o.tp != 1)) return error.UnsupportedLearningFormat;
+     if (o.slide and captured != null) return error.TrainingOnCapturedGlue;
+-    const page_tokens = try @import("cuda_kv_lanes.zig").paging();
+-    if (page_tokens > 0 and (o.tp != 1 or o.slide or captured != null)) return error.FlashNextPagesUnsupported;
+     // pending DeltaNet rows run on one GPU only: TF_FLASHNEXT_KEEP_LATE=1 with tensor parallel is refused
+     const Draft = @import("cuda_mtp_draft.zig").Draft;
+     const late_fits = o.tp == 1;
+@@ -127,8 +132,11 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     if (own.ranks) |r| try load_cache.finishAfter(.{ r, std.math.maxInt(u64) }, ranks.Session.room) else load_cache.finish();
+     // the weights are in: the n-gram table into the page cache behind them, so the first prompt finds its rows in RAM
+     own.engine.ngram.warm();
++    const engine_paged = page_tokens > 0 and @import("cuda_kv_lanes.zig").enginePaged();
+     return .{
+         .layout = own.kv.layout,
++        .engine_paged = engine_paged,
++        .free_streams = @intFromBool(engine_paged), // no window paid for the engine's own: it is a pool lane
+         .vision = own.vision,
+         .backend = own.backend(),
+         .facts = own.facts(),
+diff --git a/zig/src/families/flashnext/cuda_lanes_snap.zig b/zig/src/families/flashnext/cuda_lanes_snap.zig
+index 3b60f68a0..94b0080a6 100644
+--- a/zig/src/families/flashnext/cuda_lanes_snap.zig
++++ b/zig/src/families/flashnext/cuda_lanes_snap.zig
+@@ -19,16 +19,24 @@ pub fn Snaps(comptime Cuda: type) type {
+             return old;
+         }
+ 
++        /// Where the stream's pass keeps states: the shared store's plan when the lane keeps (TF_KV_SHARE), else the
++        /// prompt cache's.
++        pub fn marksOf(self: *const Cuda, s: *const lanes.Stream, l: anytype) []const u32 {
++            if (self.kv.prompts == null) return s.reuse.marks;
++            return if (l.keeps) l.marks else &.{};
++        }
++
+         /// The chunk's stop: the first cache mark in [at, stop0) it cannot keep on the way; kept ones into `marks`.
+         pub fn cut(self: *Cuda, s: *lanes.Stream, l: anytype, ids: []const u32, at: usize, stop0: usize, marks: *[parts.max_marks]parts.Mark) struct { stop: usize, kept: usize } {
+             var n: usize = 0;
+             const forms = self.engine.batch_k.forms; // TF_FLASHNEXT_KEEP_INPASS and _GDN_FUSED as the load read them
+             const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and forms.gdn_fused;
+-            for (s.reuse.marks) |m| if (m > at and m < stop0) {
++            const paged = self.kv.prompts != null; // the store keeps the rows as pages: a state holds the rest
++            for (marksOf(self, s, l)) |m| if (m > at and m < stop0) {
+                 if (inpass and n < parts.max_marks) {
+-                    if (snap.prepare(self.gpa, self.engine.driver, m, historyAt(l.seq.history, ids, at, m), l.seq.heads, l.seq.kv, if (l.draft) |*d| d.kv else null)) |p| {
++                    if (snap.prepare(self.gpa, self.engine.driver, m, historyAt(l.seq.history, ids, at, m), l.seq.heads, l.seq.kv, if (l.draft) |*d| d.kv else null, paged)) |p| {
+                         l.prepared[n] = p;
+-                        marks[n] = .{ .at = m, .base = p.buf.ptr };
++                        marks[n] = .{ .at = m, .base = p.buf.ptr, .rows = p.rows() };
+                         n += 1;
+                         continue;
+                     } else |_| {} // no room for it now: the pass stops at the mark as before
+@@ -42,7 +50,19 @@ pub fn Snaps(comptime Cuda: type) type {
+         pub fn handOver(self: *Cuda, s: *lanes.Stream, l: anytype, marks: []const parts.Mark) !void {
+             for (l.prepared[0..marks.len]) |p| try snap.finish(self.stream, &l.seq, if (l.draft) |*d| d else null, p.?);
+             try self.stream.synchronize();
+-            if (s.reuse.hook) |k| for (marks) |m| k.at(k.ptr, s, @intCast(m.at));
++            if (self.kv.prompts != null) {
++                for (marks) |m| keep(self, s, l, m.at);
++            } else if (s.reuse.hook) |k| for (marks) |m| k.at(k.ptr, s, @intCast(m.at));
++        }
++
++        /// TF_KV_SHARE: the store takes the lane's pages below mark `at` and its state there (save); a failure keeps
++        /// nothing, and the pass goes on.
++        pub fn keep(self: *Cuda, s: *lanes.Stream, l: anytype, at: usize) void {
++            const pr = self.kv.prompts orelse return;
++            const key = @import("core").kv_prompts.cacheKey(s) orelse return;
++            if (self.kv.pool.?.keep(pr, &l.seq, key, at, @ptrCast(s))) |whole| {
++                if (whole) l.kept += 1;
++            } else |e| std.log.warn("flashnext: prompt pages not kept: {s}", .{@errorName(e)});
+         }
+ 
+         /// The kept states a chunk prepared that the cache did not take.
+@@ -58,8 +78,11 @@ pub fn Snaps(comptime Cuda: type) type {
+         }
+ 
+         pub fn bytes(ptr: *anyopaque, at: u32) u64 {
++            const self = of(ptr);
++            // TF_KV_SHARE: the rows are the store's pages, a state the rest (the layout's slot)
++            if (self.kv.prompts != null) return snap.bytesKv(0, self.engine.heads, self.engine.kv, null);
+             // a state is sized by the larger head cache a stream may hold (bf16, cuda_mtp_draft.zig headFormat)
+-            return snap.bytesKv(at, of(ptr).engine.heads, of(ptr).engine.kv, if (of(ptr).head != null) .bf16 else null);
++            return snap.bytesKv(at, self.engine.heads, self.engine.kv, if (self.head != null) .bf16 else null);
+         }
+ 
+         /// The owner stream's state, its prompt pass standing at `at` (a drafting stream's with the head's rows).
+@@ -76,7 +99,7 @@ pub fn Snaps(comptime Cuda: type) type {
+             // pending DeltaNet rows into the states first: a snapshot holds them as they stand
+             if (l.draft) |*d| try self.ops().flushLate(&l.seq, d);
+             if (self.ranks) |r| return try r.save(&l.seq, if (l.draft) |*d| d else null);
+-            return try snap.save(self.gpa, self.engine.driver, self.stream, &l.seq, if (l.draft) |*d| d else null);
++            return try snap.saveAs(self.gpa, self.engine.driver, self.stream, &l.seq, if (l.draft) |*d| d else null, self.kv.prompts != null);
+         }
+ 
+         pub fn restore(ptr: *anyopaque, owner: ?*anyopaque, saved: *anyopaque) anyerror!void {
+diff --git a/zig/src/families/flashnext/cuda_paging_snap_test.zig b/zig/src/families/flashnext/cuda_paging_snap_test.zig
+index f53237e14..e336ccbd8 100644
+--- a/zig/src/families/flashnext/cuda_paging_snap_test.zig
++++ b/zig/src/families/flashnext/cuda_paging_snap_test.zig
+@@ -215,3 +215,51 @@ fn pooledHead(kv: Kv, head_kv: Kv) !void {
+     for (saved[0..n], Fake.copies[0..n]) |a, b| try std.testing.expectEqual([3]u64{ a[1], a[0], a[2] }, b);
+     try std.testing.expectEqual(@as(usize, 150), head.len);
+ }
++
++test "TF_KV_SHARE: a state on the store's pages copies the DeltaNet states and the n-gram tail alone, the head's rows left too" {
++    for ([_]Kv{ .bf16, .fp8, .nvfp4 }) |kv| for ([_]bool{ false, true }) |drafting| try onPages(kv, drafting);
++}
++
++fn onPages(kv: Kv, drafting: bool) !void {
++    var d = Fake.driver();
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    var f: Fixture = undefined;
++    f.ids = .{ 7, 2, 11, 0 };
++    f.format = kv;
++    f.init(&d);
++    var seq = f.seq(&d);
++    var p = f.paged(&d);
++    p.head = .bf16;
++    seq.paged = p;
++    const Draft = @import("cuda_mtp_draft.zig").Draft;
++    var head = try Draft.initIn(std.testing.allocator, &d, 200, 8, 16, &p, 0xa000_0000, Draft.runBytes(8, 16));
++    defer head.deinit();
++    head.len = seq.fed;
++    const kept = try snap.saveAs(std.testing.allocator, &d, stream, &seq, if (drafting) &head else null, true);
++    defer snap.drop(std.testing.allocator, stream, kept);
++    try std.testing.expectEqual(@as(usize, 150), kept.at);
++    try std.testing.expectEqual(@as(usize, 0), kept.rows());
++    try std.testing.expectEqual(drafting, kept.head);
++    // the conv windows and states, then the tail: no page is read, and the head's rows stay on the pages
++    try std.testing.expectEqual(@as(usize, 2 * wt.linear_n + 1), Fake.n);
++    var off: u64 = 0;
++    for (Fake.copies[0..Fake.n]) |copy| {
++        try std.testing.expect(copy[1] < p.base or copy[1] == seq.tail.ptr);
++        try std.testing.expectEqual(kept.buf.ptr + off, copy[0]);
++        off += copy[2];
++    }
++    try std.testing.expectEqual(@as(u64, snap.bytesKv(0, .full, kv, null)), off);
++    // an in-pass mark writes its tail where this state's buffer holds it (Mark.rows)
++    try std.testing.expectEqual(off - snap.layout.tail_size, snap.layout.tail(kept.rows(), kv));
++    Fake.n = 0;
++    seq.fed = 0;
++    seq.history = .{ 0, 0 };
++    head.len = 0;
++    try snap.restore(stream, &seq, if (drafting) &head else null, kept);
++    try std.testing.expectEqual(@as(usize, 2 * wt.linear_n + 1), Fake.n);
++    try std.testing.expectEqual(@as(usize, 150), seq.fed);
++    try std.testing.expectEqual([2]i64{ 5, 9 }, seq.history);
++    if (drafting) try std.testing.expectEqual(@as(usize, 150), head.len);
++    // a drafting stream takes no state kept without the head's rows
++    if (!drafting) try std.testing.expectError(error.NoHeadState, snap.restore(stream, &seq, &head, kept));
++}
+diff --git a/zig/src/families/flashnext/cuda_snap.zig b/zig/src/families/flashnext/cuda_snap.zig
+index f87051304..035b3afe9 100644
+--- a/zig/src/families/flashnext/cuda_snap.zig
++++ b/zig/src/families/flashnext/cuda_snap.zig
+@@ -56,6 +56,14 @@ pub const Snap = struct {
+     kv: Kv = .bf16,
+     /// The format of the head's rows when it holds them (cuda_mtp_draft.zig headFormat).
+     head_kv: Kv = .bf16,
++    /// TF_KV_SHARE: its attention rows (and the head's) stay on the pool's pages the shared store holds; it copies the
++    /// DeltaNet states and the n-gram tail alone.
++    paged: bool = false,
++
++    /// The attention rows its buffer holds: `at`, or none when they stay on the store's pages.
++    pub fn rows(s: *const Snap) usize {
++        return if (s.paged) 0 else s.at;
++    }
+ };
+ 
+ /// Where a kept state's pieces sit in its buffer (move's order) for a pass's marks (Hooks.marks): whole heads only.
+@@ -115,7 +123,8 @@ fn attnOrder(layers: usize, at: usize, h: Heads, kv: Kv) [4]Piece {
+     };
+ }
+ 
+-/// Each piece of the sequence (and the head's cache) to or from the buffer at `base`; .rows: the attention rows only.
++/// Each piece of the sequence (and the head's cache) to or from the buffer at `base`, its first `at` attention rows (0:
++/// the DeltaNet states and the tail alone); .rows: the attention rows only.
+ fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize, way: Way) !void {
+     const dr = stream.d;
+     var off: u64 = 0;
+@@ -164,24 +173,30 @@ fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize,
+ 
+ /// A copy of `seq` (and of the head's cache, with `d`) as it stands after `seq.fed` tokens.
+ pub fn save(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft) !*Snap {
++    return saveAs(gpa, driver, stream, seq, d, false);
++}
++
++/// `save`; `paged`: the attention rows stay on the pages the shared store takes (Snap.paged).
++pub fn saveAs(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, paged: bool) !*Snap {
+     const at = seq.fed;
+     if (d) |h| if (h.len != at or h.drafted != 0) return error.NotAtMark;
+-    const snap = try gpa.create(Snap);
+-    errdefer gpa.destroy(snap);
+-    const head_kv: ?Kv = if (d) |h| h.kv else null;
+-    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesKv(at, seq.heads, seq.kv, head_kv)), .at = at, .history = seq.history, .head = d != null, .heads = seq.heads, .kv = seq.kv, .head_kv = head_kv orelse .bf16 };
+-    errdefer snap.buf.free();
+-    errdefer cuda.completion.drain(driver, stream, "a failed snapshot save did not drain");
+-    try move(stream, seq, d, snap.buf.ptr, at, .save);
++    const snap = try prepare(gpa, driver, at, seq.history, seq.heads, seq.kv, if (d) |h| h.kv else null, paged);
++    errdefer {
++        cuda.completion.drain(driver, stream, "a failed snapshot save did not drain");
++        snap.buf.free();
++        gpa.destroy(snap);
++    }
++    try move(stream, seq, d, snap.buf.ptr, snap.rows(), .save);
+     try stream.synchronize();
+     return snap;
+ }
+ 
+ /// A kept state for position `at` that a pass running past it fills (Hooks.marks); `finish` adds the attention rows.
+-pub fn prepare(gpa: std.mem.Allocator, driver: *const cuda.Driver, at: usize, history: [2]i64, heads: Heads, kv: Kv, head_kv: ?Kv) !*Snap {
++pub fn prepare(gpa: std.mem.Allocator, driver: *const cuda.Driver, at: usize, history: [2]i64, heads: Heads, kv: Kv, head_kv: ?Kv, paged: bool) !*Snap {
+     const snap = try gpa.create(Snap);
+     errdefer gpa.destroy(snap);
+-    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesKv(at, heads, kv, head_kv)), .at = at, .history = history, .head = head_kv != null, .heads = heads, .kv = kv, .head_kv = head_kv orelse .bf16 };
++    snap.* = .{ .buf = undefined, .at = at, .history = history, .head = head_kv != null, .heads = heads, .kv = kv, .head_kv = head_kv orelse .bf16, .paged = paged };
++    snap.buf = try cuda.DeviceBuffer.alloc(driver, bytesKv(snap.rows(), heads, kv, head_kv));
+     return snap;
+ }
+ 
+@@ -190,7 +205,7 @@ pub fn finish(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *Snap) !v
+     if (seq.fed < snap.at) return error.NotAtMark;
+     if (snap.kv != seq.kv) return error.KvFormat;
+     if (d) |h| if (!snap.head or h.len < snap.at or h.kv != snap.head_kv) return error.NotAtMark;
+-    try move(stream, seq, d, snap.buf.ptr, snap.at, .rows);
++    try move(stream, seq, d, snap.buf.ptr, snap.rows(), .rows);
+ }
+ 
+ /// `seq` (and the head's cache, with `d`) becomes `snap`'s state; refused before any copy when it cannot hold it.
+@@ -200,7 +215,7 @@ pub fn restore(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *const S
+     if (snap.kv != seq.kv) return error.KvFormat;
+     if (d) |h| if (!snap.head or snap.at > h.cap or h.kv != snap.head_kv) return error.NoHeadState;
+     // a state with the head's rows serves a stream without drafts too: those rows stay in the buffer
+-    try move(stream, seq, d, snap.buf.ptr, snap.at, .restore);
++    try move(stream, seq, d, snap.buf.ptr, snap.rows(), .restore);
+     try stream.synchronize();
+     seq.history = snap.history;
+     seq.fed = snap.at;
+diff --git a/zig/src/families/glm/cuda_share.zig b/zig/src/families/glm/cuda_share.zig
+index 365a1f8b2..71fc7dea3 100644
+--- a/zig/src/families/glm/cuda_share.zig
++++ b/zig/src/families/glm/cuda_share.zig
+@@ -6,15 +6,8 @@ const engine = @import("cuda_engine.zig");
+ const page_rows = @import("cuda_state.zig").page_rows;
+ const Stream = @import("lanes").Stream;
+ 
+-/// Image passes require the server's content key; text without a key retains its token identity.
+-pub fn cacheKey(s: *const Stream) ?[]const u32 {
+-    if (s.key.len != 0) return if (s.key.len == s.prompt_len) s.key else null;
+-    return if (s.images.len == 0) s.prompt() else null;
+-}
+-
+-pub fn cacheable(s: *const Stream) bool {
+-    return s.prompt_logprobs == null and !s.untaught and s.embedding == null and cacheKey(s) != null;
+-}
++pub const cacheKey = kp.cacheKey;
++pub const cacheable = kp.cacheable;
+ 
+ /// Below 4 states a stream: that many, and their slots' --prompt-cache-gib where asking it keeps all, else the most.
+ pub fn advice(states: usize, parallel: usize, l: kv.Layout, planned: ?kv.Budget) ?struct { states: usize, gib: ?u64, most: usize } {
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index 7e1a007a5..6e23c99ab 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -324,7 +324,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
+         return null;
+     }
+     const share = try prompt_pages.wanted(F, loaded); // TF_KV_SHARE: the cache is pool pages, kept by the family's store
+-    if (o.learn_conversations and share) {
++    if (o.learn_conversations and share and !@hasDecl(F, "share_disk")) { // a family with a paged image spills through its store
+         problem.* = "--learn-conversations writes the host prompt cache's states, and TF_KV_SHARE keeps prompts as pool pages instead: serve with one of the two";
+         return null;
+     }
+@@ -405,7 +405,14 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
+     errdefer if (h.store) |store| kv_pages.closeStore(gpa, store);
+     const share_limit = if (!share) 0 else if (counted.slots != null) paged.?.snaps else try @import("core").kv_prompts.sharing(); // what its slots hold
+     if (comptime @hasDecl(F, "share_attach")) if (@import("cuda_streams.zig").opensStore(F, share, cache, share_limit)) {
++        // the disk's identity probed first: its pass keeps a copy, as a server without TF_KV_SHARE names its files
++        const disk_id = if (comptime @hasDecl(F, "share_disk")) if (o.learn_conversations) if (o.learn) |_| try cuda_disk.keptIdentity(cuda_disk.keptDisk(F).?, F.model_type, a, io, &g.ctx, o, kernels, loaded) else null else null else null;
+         h.prompts = try prompt_pages.Adapter.open(F, gpa, loaded.target, @intCast(layout.?.page_tokens), share_limit);
++        if (comptime @hasDecl(F, "share_disk")) if (disk_id) |id| cuda_disk.attachShared(F, o, o.learn.?, id.id, id.rate, h.prompts.?) catch |e| {
++            h.prompts.?.close();
++            h.prompts = null;
++            return e;
++        };
+     };
+     errdefer if (h.prompts) |x| x.close();
+     var conversations = false;
+diff --git a/zig/src/native/cuda_disk.zig b/zig/src/native/cuda_disk.zig
+index 4ff1ee1e1..cd4a7092d 100644
+--- a/zig/src/native/cuda_disk.zig
++++ b/zig/src/native/cuda_disk.zig
+@@ -207,26 +207,46 @@ pub fn keptDisk(comptime F: type) ?type {
+ pub fn attachKept(comptime K: type, name: []const u8, a: Allocator, io: std.Io, ctx: *const cuda.Context, o: api.Open, root: []const u8, kernels: ?[]const u8, loaded: anytype, store: *api.prompt_cache.Store) !void {
+     // a module that opens the store itself (several ranks' parts, say) declares attach, and takes identityOf from here
+     if (comptime @hasDecl(K, "attach")) return K.attach(a, io, ctx, o, root, kernels, loaded, store) else {
+-        if (@hasDecl(K, "bind")) K.bind(loaded.target, ctx); // the context the store's copies make current
+-        const p = try K.probe(a, io, loaded.backend, loaded.target);
+-        const staging = stagingOf(K, loaded.target);
+-        try open(o, root, try keptKey(K, a, io, ctx, o.dir, kernels, loaded.target, p.hash, .{ .family = name, .backend = "cuda" }), p.rate, store, name, staging);
++        const id = try keptIdentity(K, name, a, io, ctx, o, kernels, loaded);
++        try open(o, root, id.id, id.rate, store, name, stagingOf(K, loaded.target));
+     }
+ }
+ 
+-/// K.staging, else null (the store's default); a K that declares attach opens the store itself, its staging unread.
+-fn stagingOf(comptime K: type, t: anytype) ?u64 {
+-    return if (@hasDecl(K, "staging")) K.staging(t) else null;
++/// The identity of disk module K's states (its probe on this thread, its facts and policy) and the prompt rate the
++/// probe measured: the directory a store of either kind (copies, or TF_KV_SHARE's pages) reads and writes.
++pub fn keptIdentity(comptime K: type, name: []const u8, a: Allocator, io: std.Io, ctx: *const cuda.Context, o: api.Open, kernels: ?[]const u8, loaded: anytype) !struct { id: u64, rate: f64 } {
++    if (@hasDecl(K, "bind")) K.bind(loaded.target, ctx); // the context the store's copies make current
++    const p = try K.probe(a, io, loaded.backend, loaded.target);
++    return .{ .id = try keptKey(K, a, io, ctx, o.dir, kernels, loaded.target, p.hash, .{ .family = name, .backend = "cuda" }), .rate = p.rate };
+ }
+ 
+-fn open(o: api.Open, root: []const u8, id: u64, rate: f64, store: *api.prompt_cache.Store, name: []const u8, staging: ?u64) !void {
++/// TF_KV_SHARE's disk tier for a family on the core pool (F.share_disk): the store opened under `id`, as `open` does.
++pub fn attachShared(comptime F: type, o: api.Open, root: []const u8, id: u64, rate: f64, prompts: anytype) !void {
++    var opts = options(o, root, id, prompts.store.rules);
++    opts.slots = null; // the tree's snapshot slots bound RAM (TF_KV_SHARE=n), not --checkpoint-slots
++    try prompts.attachDisk(F, opts, rate);
++    const r = prompts.disk.?;
++    std.log.info("{s}: conversation states on disk in {s} ({d} states, {d} MiB of {d} MiB), written as the shared store evicts them", .{ F.model_type, r.dir, r.states.items.len, r.held() >> 20, r.cap >> 20 });
++}
++
++/// The disk store's options under `o` for identity `id` and a store's rules.
++fn options(o: api.Open, root: []const u8, id: u64, rules: anytype) rows.Options {
+     const gibs = struct {
+         fn bytes(g: f64) u64 {
+             return @intFromFloat(g * (1 << 30));
+         }
+     }.bytes;
+     // --spill-gib: evicted states only (or with --learn-conversations, both); --checkpoint-slots bounds RAM beside it
+-    var opts: rows.Options = .{ .root = root, .identity = id, .cap = gibs(o.learn_gib), .floor = gibs(o.learn_min_free_gib), .daily = gibs(o.learn_daily_gib), .lookahead = store.rules.lookahead, .planned = store.rules.planned, .grid = store.rules.grid, .spill = o.spill, .slots = @import("disk_spill.zig").slots(o) };
++    return .{ .root = root, .identity = id, .cap = gibs(o.learn_gib), .floor = gibs(o.learn_min_free_gib), .daily = gibs(o.learn_daily_gib), .lookahead = rules.lookahead, .planned = rules.planned, .grid = rules.grid, .spill = o.spill, .slots = @import("disk_spill.zig").slots(o) };
++}
++
++/// K.staging, else null (the store's default); a K that declares attach opens the store itself, its staging unread.
++fn stagingOf(comptime K: type, t: anytype) ?u64 {
++    return if (@hasDecl(K, "staging")) K.staging(t) else null;
++}
++
++fn open(o: api.Open, root: []const u8, id: u64, rate: f64, store: *api.prompt_cache.Store, name: []const u8, staging: ?u64) !void {
++    var opts = options(o, root, id, store.rules);
+     if (staging) |bytes| opts.staging_bytes = bytes; // else the store's own default
+     const r = try rows.attach(store.gpa, store, opts);
+     r.prefill_rate = rate;
+diff --git a/zig/src/native/cuda_kv_pool.zig b/zig/src/native/cuda_kv_pool.zig
+index ce9004391..373de359a 100644
+--- a/zig/src/native/cuda_kv_pool.zig
++++ b/zig/src/native/cuda_kv_pool.zig
+@@ -600,3 +600,33 @@ test "kv pages: LFM2-MoE declares neither keeps_no_prompts nor snap_save and pla
+     try std.testing.expectEqual(try kv_pool.plan(l, budgetOf(struct {}, l, 3 << 29, o, 8192, false, false, 0, null)), (try plan(lfm, arena.allocator(), l, 3 << 29, o, 8192, &problem, false, false, 0, null)).?);
+     try std.testing.expectEqual(@as(u64, 0), kept(lfm, .{}, null, o, 40 << 30, 0, 0, false).copied); // no store either way
+ }
++
++test "TF_FLASHNEXT_ENGINE_PAGED: the engine's own window, set aside beside the pool, becomes the pool's pages" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var problem: []const u8 = "";
++    const F = struct {
++        pub const window_rows: u32 = 16;
++    };
++    // Flash Next at fp8 with the bf16 head: 15.81 KiB a token on 256-row pages, a 387 MiB state run, a 110 MiB slot
++    const mib: u64 = 1 << 20;
++    const l: kv_pool.Layout = .{ .fixed_bytes = 4 << 10, .token_bytes = 16_192, .page_tokens = 256, .snap_bytes = 110 * mib, .run_bytes = 387 * mib };
++    const window: u64 = 262_144;
++    const own = 4220 * mib; // the engine's own window as its sequence takes it (4.12 GiB)
++    const o: api.Open = .{ .dir = "", .model_type = "qwen4_exp", .lanes = 15, .prompt_cache_gib = 1 };
++    const room: u64 = 13 << 30;
++    const windowed = served(l, 0, own, own, room); // today: the window paid first, beside the pool
++    const engine = served(l, 1, own, own, room); // ENGINE_PAGED: nothing paid first
++    try std.testing.expectEqual(room - own, windowed.room);
++    try std.testing.expectEqual(room, engine.room);
++    const before = (try plan(F, a, windowed.layout.?, windowed.room, o, window, &problem, false, false, 0, null)).?;
++    const after = (try plan(F, a, engine.layout.?, engine.room, o, window, &problem, false, true, 0, null)).?;
++    try std.testing.expectEqual(before.lanes, after.lanes);
++    try std.testing.expectEqual(before.copied + before.snaps * l.snap_bytes, after.copied + after.snaps * l.snap_bytes); // the asked cache, as before
++    // the window's bytes as pages, whole pages of them (its tail under a page stays with the plan's rounding)
++    try std.testing.expect(after.pages >= before.pages + own / l.pageBytes());
++    try std.testing.expect(after.pages <= before.pages + own / l.pageBytes() + 1);
++    const shown = (try text(F, a, own, l, after, true, false, window, .{ .snaps = 0, .copied = 1 << 30, .snap_bytes = 0 }, "fp8"))[0];
++    try std.testing.expect(std.mem.startsWith(u8, shown, "the engine's own and 14 more taking "));
++}
+diff --git a/zig/src/native/cuda_prompt_pages.zig b/zig/src/native/cuda_prompt_pages.zig
+index 3869d2a92..a5d403ed6 100644
+--- a/zig/src/native/cuda_prompt_pages.zig
++++ b/zig/src/native/cuda_prompt_pages.zig
+@@ -6,6 +6,8 @@ const snaps = @import("cuda_snaps.zig");
+ const radix = api.prompt_radix;
+ const kv = core.kv_pool;
+ const hooks = core.kv_prompts;
++const pc = api.prompt_cache;
++const rows = pc.rows;
+ const Allocator = std.mem.Allocator;
+ 
+ /// Whether the family keeps prompts this way: it declares the hooks, its streams are on pages and TF_KV_SHARE is set.
+@@ -31,6 +33,7 @@ pub const Adapter = struct {
+     store: radix.Store,
+     detach: *const fn (*anyopaque) void,
+     target: *anyopaque,
++    disk: ?*rows.Rows = null, // --spill-gib: states the tree evicts, written first and read back (attachDisk)
+ 
+     /// The family's store, its pool's reclaim evicting the tree's idle pages; null: the family has no pool.
+     pub fn open(comptime F: type, gpa: Allocator, target: anytype, page_tokens: u32, snap_limit: usize) !?*Adapter {
+@@ -62,14 +65,68 @@ pub const Adapter = struct {
+         };
+     }
+ 
+-    /// The family stops calling, the pool's reclaim goes, the tree drops its states and releases its pages.
++    /// The family stops calling, the pool's reclaim goes, the tree drops its states and releases its pages; with a
++    /// disk, every state is written first, so a restart reads them back.
+     pub fn close(x: *Adapter) void {
+         x.detach(x.target);
+         x.pool.leaveReclaim(x);
++        if (x.disk) |r| {
++            if (r.spill != .off) x.store.tree.spillAll();
++            rows.write.stop(r, rows.write.nowNs() + 30 * std.time.ns_per_s);
++        }
+         x.store.deinit();
++        if (x.disk) |r| r.deinit();
+         x.gpa.destroy(x);
+     }
+ 
++    /// --spill-gib with TF_KV_SHARE: the disk tier under `o` in the family's paged image (F.share_disk), each state
++    /// the tree evicts written before its pages go, and a lookup reaching past what RAM holds read back.
++    pub fn attachDisk(x: *Adapter, comptime F: type, o: rows.Options, prefill_rate: f64) !void {
++        const r = try rows.Rows.open(x.gpa, .{ .ptr = x.target, .vtable = &F.share_disk.vtable }, o);
++        r.prefill_rate = prefill_rate;
++        x.disk = r;
++        x.store.disk = r;
++        x.store.tree.spill = .{ .ctx = x, .call = spill };
++        x.store.recall = .{ .ctx = x, .call = recall };
++    }
++
++    /// A state leaving the tree written to disk now, its rows read from the pages it still holds.
++    fn spill(ctx: *anyopaque, tokens: []const u32, at: u32, saved: pc.Saved, pages: []const u32) void {
++        const x = of(ctx);
++        const r = x.disk orelse return;
++        var state: hooks.PagedState = .{ .saved = saved, .pages = @constCast(pages) };
++        var e: pc.Entry = .{ .tokens = @constCast(tokens), .at = at, .saved = &state, .bytes = 0, .born = at, .used = 0, .last = &.{} };
++        rows.write.queued(r, &e, &.{});
++        rows.write.evicted(r, &e); // written (or staged) before it returns: the pages may go
++        rows.write.dropped(r, &e);
++    }
++
++    /// The disk state the store chooses for `prompt` past `have` (diskChoice), read into pages made free first (so
++    /// holding them evicts nothing mid-read), from the host's read-ahead when it read it; null: none, or it failed.
++    fn recall(ctx: *anyopaque, prompt: []const u32, have: u32) ?radix.Recalled {
++        const x = of(ctx);
++        const r = x.disk orelse return null;
++        rows.write.reap(r);
++        const best = x.store.diskChoice(prompt, have) orelse return null;
++        const name = r.states.items[best].name;
++        const at = r.states.items[best].at;
++        if (!x.store.reclaim(at / x.store.rules.page)) return null;
++        const i = r.find(name) orelse return null; // the room it made spilled past the disk's cap and took it
++        const saved = rows.read.read(r, i) catch |err| {
++            if (!@import("builtin").is_test) std.log.warn("prompt cache: disk restore of {d} tokens failed ({s}); prefilling them", .{ at, @errorName(err) });
++            return null;
++        };
++        const w: *hooks.PagedState = @ptrCast(@alignCast(saved));
++        const pages = x.gpa.dupe(u32, w.pages) catch {
++            r.family.vtable.drop(r.family.ptr, saved);
++            return null;
++        };
++        x.pool.gpa.free(w.pages); // the holds are the tree's to take now; the family made `w` from the pool's gpa
++        const inner = w.saved;
++        x.pool.gpa.destroy(w);
++        return .{ .saved = inner, .at = at, .bytes = x.store.tree.family.vtable.bytes(x.store.tree.family.ptr, at), .pages = pages };
++    }
++
+     fn of(ctx: *anyopaque) *Adapter {
+         return @ptrCast(@alignCast(ctx));
+     }
+@@ -164,3 +221,136 @@ test "TF_KV_SHARE: a state past the unpaged cache's whole budget names it where
+     try testing.expectEqualStrings("", hint(Fake, windows)); // a window a stream: the store cannot share
+     try testing.expectEqualStrings("", hint(struct {}, paged)); // a family without the store's hooks
+ }
++
++/// A family on a real pool whose states keep 16 bytes of their own and rows of 4 bytes a token on 256-token pages
++/// (host memory standing in for the device), with TF_KV_SHARE's disk image over them.
++const Paged = struct {
++    pool: kv.Pool,
++    mem: [8][256 * row]u8 = @splat(@splat(0)),
++    prompts: ?hooks.Prompts = null,
++    restored: ?*State = null,
++
++    const row = 4;
++    const State = struct { at: u32, own: [16]u8 };
++
++    fn of(p: *anyopaque) *Paged {
++        return @ptrCast(@alignCast(p));
++    }
++    pub fn share_pool(p: *anyopaque) ?*kv.Pool {
++        return &of(p).pool;
++    }
++    pub fn share_attach(p: *anyopaque, prompts: ?hooks.Prompts) void {
++        of(p).prompts = prompts;
++    }
++    pub fn snap_bytes(_: *anyopaque, _: u32) u64 {
++        return 16;
++    }
++    pub fn snap_save(_: *anyopaque, _: ?*anyopaque, at: u32) anyerror!*anyopaque {
++        const st = try testing.allocator.create(State);
++        st.* = .{ .at = at, .own = undefined };
++        for (&st.own, 0..) |*b, i| b.* = @intCast(i * 7 + at % 251);
++        return st;
++    }
++    pub fn snap_restore(p: *anyopaque, _: ?*anyopaque, saved: *anyopaque) anyerror!void {
++        of(p).restored = @ptrCast(@alignCast(saved));
++    }
++    pub fn snap_drop(_: *anyopaque, saved: *anyopaque) void {
++        testing.allocator.destroy(@as(*State, @ptrCast(@alignCast(saved))));
++    }
++    pub const snap_lookahead: u32 = 0;
++
++    pub const share_disk = struct {
++        const image: rows.Image = .{ .parts = parts, .gather = gather, .blank = blank, .scatter = scatter };
++        pub const vtable: pc.Snapshots.VTable = .{ .bytes = snap_bytes, .save = snap_save, .restore = snap_restore, .drop = drop, .rows = &image };
++
++        fn parts(_: *anyopaque, at: u32, out: *std.ArrayList(rows.image.Part), a: Allocator) anyerror!void {
++            try out.append(a, .{ .bytes = 16 });
++            try out.append(a, .{ .bytes = @as(u64, at) * row, .row = row });
++        }
++        /// Byte `off` of a paged state's image: its own bytes, then each row on its page.
++        fn byte(p: *Paged, w: *hooks.PagedState, off: u64) *u8 {
++            const st: *State = @ptrCast(@alignCast(w.saved));
++            if (off < 16) return &st.own[@intCast(off)];
++            const r: usize = @intCast((off - 16) / row);
++            return &p.mem[w.pages[r / 256]][(r % 256) * row + @as(usize, @intCast((off - 16) % row))];
++        }
++        fn gather(ptr: *anyopaque, saved: pc.Saved, ranges: []const rows.image.Range, out: []u8) anyerror!void {
++            var o: usize = 0;
++            for (ranges) |g| for (0..g.len) |k| {
++                out[o] = byte(of(ptr), @ptrCast(@alignCast(saved)), g.off + k).*;
++                o += 1;
++            };
++        }
++        fn scatter(ptr: *anyopaque, saved: pc.Saved, ranges: []const rows.image.Range, in: []const u8) anyerror!void {
++            var o: usize = 0;
++            for (ranges) |g| for (0..g.len) |k| {
++                byte(of(ptr), @ptrCast(@alignCast(saved)), g.off + k).* = in[o];
++                o += 1;
++            };
++        }
++        fn blank(ptr: *anyopaque, at: u32) anyerror!pc.Saved {
++            const pool = &of(ptr).pool;
++            const st = try testing.allocator.create(State);
++            errdefer testing.allocator.destroy(st);
++            st.* = .{ .at = at, .own = @splat(0) };
++            const w = try pool.gpa.create(hooks.PagedState);
++            errdefer pool.gpa.destroy(w);
++            w.* = .{ .saved = st, .pages = try hooks.holdBlob(pool.gpa, pool, at / 256) };
++            return w;
++        }
++        fn drop(ptr: *anyopaque, saved: pc.Saved) void {
++            const pool = &of(ptr).pool;
++            const w: *hooks.PagedState = @ptrCast(@alignCast(saved));
++            snap_drop(ptr, w.saved);
++            hooks.dropBlob(pool.gpa, pool, &w.pages);
++            pool.gpa.destroy(w);
++        }
++    };
++};
++
++test "TF_KV_SHARE's disk tier: a state the tree evicts is written, its pages go, and a lookup reads it back byte for byte" {
++    const a = testing.allocator;
++    var f: Paged = .{ .pool = try kv.Pool.init(a, 8, 256 * Paged.row) };
++    defer f.pool.deinit();
++    const x = (try Adapter.open(Paged, a, &f, 256, 4)).?;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
++    defer a.free(root);
++    const p = f.prompts.?;
++    try x.attachDisk(Paged, .{ .root = root, .identity = 7, .cap = 1 << 30, .floor = 0, .daily = 1 << 30, .spill = .evicted, .sync_writes = true }, 0);
++    var prompt: [520]u32 = undefined;
++    for (&prompt, 0..) |*tk, i| tk.* = @intCast(1000 + i);
++    // a stream's two pages of rows, kept at 512 (a state of 16 bytes beside them)
++    var lease: kv.Lease = .{};
++    try f.pool.promise(&lease, 2);
++    try f.pool.cover(&lease, 2, null);
++    for (lease.ids.items, 0..) |id, k| for (&f.mem[id], 0..) |*b, i| {
++        b.* = @truncate(i * 31 + k * 5 + 3);
++    };
++    const before = f.mem;
++    const ids = [2]u32{ lease.ids.items[0], lease.ids.items[1] };
++    var path: [2]u32 = undefined;
++    var owner: u8 = 0;
++    try testing.expectEqual(@as(usize, 2), p.keep(&prompt, 512, &owner, lease.ids.items, &path));
++    f.pool.finish(&lease);
++    var want: [16]u8 = undefined;
++    for (&want, 0..) |*b, i| b.* = @intCast(i * 7 + 512 % 251);
++    // evicted: written first, then its pages back to the pool and its snapshot gone
++    try testing.expect(x.store.tree.evictLeaf());
++    try testing.expectEqual(@as(usize, 1), x.disk.?.states.items.len);
++    try testing.expectEqual(@as(usize, 8), f.pool.available());
++    for (ids) |id| @memset(&f.mem[id], 0xee); // the freed pages reused by someone else
++    // a later prompt reads it back into pages it holds, and resumes there with its rows and its own bytes as kept
++    var adopt: std.ArrayList(u32) = .empty;
++    defer adopt.deinit(a);
++    const plan = try p.begin(&prompt, 520, &.{}, &owner, &adopt);
++    try testing.expectEqual(@as(u32, 512), plan.from);
++    try testing.expectEqual(@as(usize, 2), adopt.items.len);
++    try testing.expectEqualSlices(u8, &want, &f.restored.?.own);
++    for (adopt.items, ids) |id, old| try testing.expectEqualSlices(u8, &before[old], &f.mem[id]);
++    for (adopt.items) |id| f.pool.release(id);
++    p.free(plan.marks);
++    x.close();
++    try testing.expect(f.pool.idle() and f.pool.available() == 8);
++}
+diff --git a/zig/src/native/cuda_startup_phase.zig b/zig/src/native/cuda_startup_phase.zig
+index 42b3626d8..b65a579b1 100644
+--- a/zig/src/native/cuda_startup_phase.zig
++++ b/zig/src/native/cuda_startup_phase.zig
+@@ -34,6 +34,7 @@ pub fn serve(h: anytype, io: std.Io, facts: lanes.Model, rows: u32, info: api.In
+     h.host.explain = explain;
+     h.host.health = @import("cuda_readiness.zig").source(h);
+     h.host.cache = h.store;
++    h.host.shared = if (h.prompts) |x| &x.store else null; // TF_KV_SHARE: the prefix wait asks the family's store
+     h.host.warm_quiet = if (info.warm_turns) nemotron.native.warm_quiet else 0;
+     if (h.lone != null) h.host.lone = .{ .ctx = h, .run = callbacks.loneRun, .sampled = true, .logprobs = h.inner.vtable.first_row != null, .structures = h.inner.vtable.first_masked != null, .min_budget = nemotron.native.lone_min_budget, .resumes = true };
+     if (h.learn != null) h.host.learner = callbacks.learner(h);

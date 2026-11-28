@@ -22,6 +22,8 @@ Settings go in `.env` beside `start.sh` as `KEY=value` lines, which are read and
 | `TENSORFOLD_DECISION_MAX_TOKENS` | `16384` | The longest decision prompt. |
 | `TENSORFOLD_MEMORY_RESERVE_GIB` | `9` | Memory the engine leaves free. Raise it when other services share the Spark. The lab runs 15 beside about 8 GiB of speech and embedding services. |
 | `TF_FLASHNEXT_KV_PAGES_ALL` | `1` | With `TF_FLASHNEXT_KV_PAGES`, every request takes its caches from the page pool, which the engine allocates at load. With `0`, a request that runs alone takes its caches from the driver when it starts, outside the reserve. On a Spark shared with other services, a long prompt then fails with "the GPU had no memory left for this request's caches", or the kernel kills a service to make room. Replies stay the same (`exact.py`), and a request that doesn't fit yet waits for pages. |
+| `TF_KV_SHARE` | `12` with `TF_FLASHNEXT_KV_PAGES` | Kept prompt states keep their rows on the page pool (patch `0018`). Requests that start with the same prompt, like sub-agents with one system prompt, fill it once and share its pages, and a resume copies only the 110 MiB recurrent part instead of the whole state. The value is the number of states kept in memory. Their slots come out of `PROMPT_CACHE_GIB`, and the rest of it becomes pool pages. On one Spark, 14 requests sharing a 15k-token system prompt took 16.9 s instead of 81.3, and the next turn of a 129k conversation took 0.8 s. Replies stay the same (`exact.py`, `tools/swarm_bench.py --compare`). `0` goes back to the copy cache. |
+| `TF_FLASHNEXT_ENGINE_PAGED` | off | `1` plans the engine's own stream as a pool lane, so the 262,144-token window it sets aside (4.12 GiB) becomes pool pages. The engine then really uses that memory, so leave it off when other services share the Spark. |
 
 ## Settings behind the benchmarks
 
@@ -32,6 +34,7 @@ PARALLEL=15
 KV_DTYPE=fp8
 TF_FLASHNEXT_KV4=values
 TF_FLASHNEXT_KV_PAGES=256
+TF_KV_SHARE=12
 TENSORFOLD_MEMORY_RESERVE_GIB=15
 PROMPT_CACHE_GIB=4
 SPILL_GIB=64

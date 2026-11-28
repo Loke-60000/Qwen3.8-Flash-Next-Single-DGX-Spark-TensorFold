@@ -147,6 +147,11 @@ export TF_FLASHNEXT_PROMPT_EXPERT_TILE="${TF_FLASHNEXT_PROMPT_EXPERT_TILE:-2}"
 # takes them from the driver when it starts, outside the reserve, and a long prompt can fail for memory or make the kernel kill
 # another service. Replies are the same either way (exact.py).
 export TF_FLASHNEXT_KV_PAGES_ALL="${TF_FLASHNEXT_KV_PAGES_ALL:-1}"
+# With TF_FLASHNEXT_KV_PAGES, kept prompt states keep their rows on the pool's pages (patch 0018). Requests that share a prompt
+# start share its pages, and a resume copies only the 110 MiB recurrent part. TF_KV_SHARE is the number of states kept in memory;
+# their 110 MiB slots come out of PROMPT_CACHE_GIB and the rest of it becomes pool pages. On a GB10, 14 requests with one
+# 15k-token system prompt took 16.9 s instead of 81.3. Replies are the same (exact.py). 0 goes back to the copy cache.
+if [[ -n "${TF_FLASHNEXT_KV_PAGES:-}" && "$TF_FLASHNEXT_KV_PAGES" != 0 ]]; then export TF_KV_SHARE="${TF_KV_SHARE:-12}"; fi
 # Prefill (patch 0004, the v1.1.4 series' 0006 and 0015 ported): prompt passes run the MXFP8 projections 1,024 columns or wider on a
 # 128 x 128 tile with the block scales folded into the weights (one fp32 sum over K; 1.4-1.65x the exact lane at a 3,072-row chunk,
 # +7-9% prefill; calls of 128 rows or fewer take its 64 x 64 form, same bits, so short prompts are not slower). Unlike the switches above it changes a prompt's numbers (within the exact kernels' rounding bound; each row's bits
