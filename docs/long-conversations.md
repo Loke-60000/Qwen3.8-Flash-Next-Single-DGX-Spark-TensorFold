@@ -34,6 +34,9 @@ the SSD and is read back when its conversation returns, token for token the same
 It's built to spare the SSD:
 
 - It writes only states pushed out of memory, and states still in memory at a planned stop.
+- With `TENSORFOLD_ROWS_RETURNING=1` (patch `0018`, shared pages), it writes only states whose conversation came back:
+  a pass that resumed a kept state, or a prompt that begins like a state evicted without a write. A one-off prompt
+  never reaches the disk, and a conversation that returns after its first state was dropped prefills once more.
 - Rows that several states share are written once.
 - States under `TENSORFOLD_ROWS_MIN_TOKENS` (16,384, patch `0012`) stay off the disk, because prefilling them costs less than
   writing their ~110 MiB of DeltaNet state.

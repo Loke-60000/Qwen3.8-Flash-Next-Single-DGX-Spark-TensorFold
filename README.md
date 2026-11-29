@@ -123,6 +123,19 @@ Four things keep long agent sessions and their sub-agents cached:
 - **The disk tier** (`SPILL_GIB`, patch `0012`) writes a state pushed out of memory to the SSD and reads it back when
   its conversation returns. It does the same for states on shared pages.
 
+The disk tier is off by default, because it writes to your SSD. For faster replies in long conversations and agent
+sessions, turn it on in `.env`. A 46K-token conversation pushed out of memory then comes back in 0.43 s instead of
+being prefilled again in 19.73 s:
+
+```bash
+SPILL_GIB=64                    # the disk tier's size
+TENSORFOLD_ROWS_RETURNING=1     # write only conversations that came back, so one-off prompts never reach the SSD
+SPILL_DAILY_GIB=24              # the most it writes in a day (the default)
+```
+
+A 100K-token state takes about 1.6 GiB on disk. `TENSORFOLD_ROWS_RETURNING=1` (patch `0018`) keeps the daily budget for
+the conversations that come back. Without it, every evicted state of 16K tokens or more is written.
+
 ![Time to first token, cold and cached. A 182K-token conversation takes 86.96 s cold and 0.21 s with 182K tokens cached. A 46K-token conversation takes 19.73 s cold and 0.43 s read back from disk](docs/images/A-flash-next-turn-v51.jpg)
 
 <details>

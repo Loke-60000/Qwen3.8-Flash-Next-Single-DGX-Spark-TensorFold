@@ -74,8 +74,13 @@ SERVED_NAME=Qwen3.8-Flash-Next                                      # the model 
 PARALLEL=5                                                          # requests at once, 1 to 16
 ABLIT=2                                                             # also serve Qwen3.8-Flash-Next-abliterated
 TENSORFOLD_DECISION_IDS=Qwen3.8-Flash-Next-decision=Qwen3.8-Flash-Next   # the decision API
-SPILL_GIB=64                                                        # the disk tier for long conversations
+SPILL_GIB=64                                                        # the disk tier: long conversations resume in under a second
+TENSORFOLD_ROWS_RETURNING=1                                         # with the disk tier: write only conversations that came back
 ```
+
+The disk tier is off by default because it writes to the SSD, at most `SPILL_DAILY_GIB` (24 GiB) a day. When the user
+wants faster replies in long conversations or agent sessions, suggest `SPILL_GIB` with `TENSORFOLD_ROWS_RETURNING=1`, and
+set them once the user agrees. A 46K-token conversation pushed out of memory then resumes in 0.43 s instead of 19.73 s.
 
 If `.env` exists, keep its lines and add or change only what the user asked. `ABLIT=2` serves a model with its safety
 refusals removed, so set it only when the user asks for the abliterated model.

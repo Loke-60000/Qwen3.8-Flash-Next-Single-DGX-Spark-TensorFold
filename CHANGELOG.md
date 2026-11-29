@@ -5,6 +5,12 @@ Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:
 
 ## Unreleased
 
+**2026-11-29: `TENSORFOLD_ROWS_RETURNING=1` spares the SSD (`0018`).** With shared pages, the disk tier wrote every
+evicted state of 16K tokens or more, so one run of long one-off prompts spent 23.4 GiB of the day's 24 GiB budget.
+With the switch on, it writes only states whose conversation came back, states a later prompt resumed and shared system
+cuts, and the budget goes to the conversations that return. It is off by default, like the disk tier itself; the
+README and README-agents.md say how to turn both on for faster long conversations.
+
 **2026-11-28: concurrent requests run together again with shared pages (`0018`).** Kept states hold pool pages,
 and a freed page went back on top of the free stack, so a stream's recurrent run went straight to the next kept state.
 Once kept states sat across the top of the pool, no new stream found a run free: 15 requests with one short prompt ran

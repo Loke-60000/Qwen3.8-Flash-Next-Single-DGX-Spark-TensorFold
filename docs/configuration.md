@@ -15,6 +15,7 @@ Settings go in `.env` beside `start.sh` as `KEY=value` lines, which are read and
 | `SPILL_DAILY_GIB` | `24` | The most the disk tier writes in a day. |
 | `SPILL_MIN_FREE_GIB` | `200` | Free disk the disk tier always leaves. |
 | `TENSORFOLD_ROWS_MIN_TOKENS` | `16384` | Shorter states stay off the disk, since prefilling them costs less than writing them. |
+| `TENSORFOLD_ROWS_RETURNING` | off | `1`: with `TF_KV_SHARE`, the disk tier writes an evicted state only when its conversation came back, a later prompt resumed it, or it is a shared system cut (patch `0018`). One-off prompts never reach the SSD. |
 | `DRAFT_VOCAB` | built-in | The tokens the draft head can propose (patch `0014`). Empty keeps the built-in list, `all` allows every token, and a list file gives your own list. `scripts/draft-vocab-fr-de.txt` adds French and German, for +10% and +18% decode with English and code unchanged. |
 | `TENSORFOLD_DECISION_IDS` | off | Decision model ids, as `id=base` entries (patches `0015` to `0017`). |
 | `TENSORFOLD_DECISION_SHARE` | `0.1` | The share of the engine's time that decisions may take while other requests decode. |
