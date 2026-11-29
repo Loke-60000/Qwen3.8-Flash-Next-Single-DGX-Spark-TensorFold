@@ -27,7 +27,9 @@ default; replies are the same with each of them on. Measured on one DGX Spark:
 - The README's speed cards and tables were measured again on this build (patches 0002 to 0028). Prose at 15 requests at
   once gives 395.3 tok/s total (372.8 before) and a first token in 479 ms (1,162 before). Prefill is 4 to 5% faster at
   every length, with 2,274 tok/s at 126K tokens. Decode of one request is 2 to 6% slower, with 84 tok/s on one coding
-  request (86.3 before) and 236 to 240 tok/s on a code edit (244 to 248 before). 14 sub-agents on one system prompt all
+  request (86.3 before) and 236 to 240 tok/s on a code edit (244 to 248 before). That drop is not the build: the same
+  evening the v1.2.7 image behind the old cards decoded one request just as slowly, right after several image builds had
+  emptied the page cache that the n-gram tables are read through. 14 sub-agents on one system prompt all
   reply in 15.1 s (19.7 before). Decision times are within 4% of before. The next-turn card and the swarm rows without
   shared pages were not measured again.
 

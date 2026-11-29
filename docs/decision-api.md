@@ -66,7 +66,7 @@ A score is the expected level index (0 = `low`, 2 = `high`). The second request 
 ## Under load
 
 Decisions run between decode rounds. While other requests decode, decisions take at most `TENSORFOLD_DECISION_SHARE` of
-the engine's time (0.1 by default), so those requests keep about 93% of their speed. With nothing decoding, a decision
+the engine's time (0.1 by default), so those requests keep about 92% of their speed. With nothing decoding, a decision
 runs at full speed. For faster decisions under load, raise the share.
 `TENSORFOLD_DECISION_MAX_TOKENS` (16,384) caps a decision prompt, because its cache sits outside the streams' memory
 plan.
