@@ -1,8 +1,8 @@
 diff --git a/docs/api.md b/docs/api.md
-index 3474a58a0..2645c0920 100644
+index 9ce789837..39695c374 100644
 --- a/docs/api.md
 +++ b/docs/api.md
-@@ -165,6 +165,17 @@ question id, and `usage.completion_tokens` 0. `probabilities` are a softmax over
+@@ -213,6 +213,17 @@ question id, and `usage.completion_tokens` 0. `probabilities` are a softmax over
  For decisions, `chat_template_kwargs` may be omitted, null, or an object containing only
  `enable_thinking: false`; other types, keys, or thinking values return HTTP 400.
  
@@ -21,12 +21,12 @@ index 3474a58a0..2645c0920 100644
  
  `POST /v1/rerank` (also `/rerank`, and by `PUT` as SGLang takes it) scores each document against a query with a
 diff --git a/docs/environment.md b/docs/environment.md
-index c2585e129..9838e8130 100644
+index 8c983800b..131da103f 100644
 --- a/docs/environment.md
 +++ b/docs/environment.md
-@@ -27,6 +27,10 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
- | `TF_QMMF_HALF_BELOW` | Whole native-size nonnegative block count; zero disables half tiles; default 96 |
- | `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS` | Exactly `0` or `1`, checked when the CUDA backend starts; default off ([profiles](profiles.md)) |
+@@ -69,6 +69,10 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TENSORFOLD_LFM3_KV_PAGES` | Exactly `0` or `1`, checked when the CUDA backend starts; unset leases pool pages ([profiles](profiles.md)) |
+ | `TENSORFOLD_UNIFIED_HOST_COUNTS` | Exactly `0` or `1`, checked when the CUDA backend starts. An integrated GPU on Linux admits against `/proc/meminfo` with `1` and against the CUDA pool with `0`; unset, it reads the pool under WSL2 (`WSL_DISTRO_NAME` set) and `/proc/meminfo` otherwise ([Windows](WINDOWS.md)) |
  | `TENSORFOLD_PROMPT_CACHE_PARTIAL` | Exactly `0` or `1`, checked when the CUDA backend starts; default off ([profiles](profiles.md)) |
 +| `TENSORFOLD_DECISION_IDS` | `id=base` entries: decision-only model ids scored through their base model or identity ([api](api.md#decisions)) |
 +| `TENSORFOLD_DECISION_ROWS` | Prompt rows a round decision scores feed while other streams decode; a whole number, default 256 |
@@ -34,19 +34,19 @@ index c2585e129..9838e8130 100644
 +| `TENSORFOLD_DECISION_MAX_TOKENS` | The longest decision prompt, in tokens; a whole number, default 16,384 |
  | `TF_HEAD_GEOMETRY` | Whole native-size nonnegative geometry count in the head benchmark |
  | `TF_ROCE_GID_INDEX` | Whole index 0 through 2147483647; unset searches for a RoCE v2 IPv4 GID |
- | `TF_GEMMA4_CHUNK_SOLO` | Gemma 4 on CUDA: a multiple of 512 from 512 through 4096; unset, empty or 512 is off. Checked when the model loads, with the family's own message |
+ | `TF_QWEN35_ATTN_ALL_ROWS` | Qwen3.8 on CUDA: exactly `0` or `1`; unset, empty or `0` keeps the current BF16 decode attention launches. `1` uses the existing rows kernel at every context length and skips the separate partial launch for decode windows wider than one row. The kernel contract compares output bytes against the original dual-launch path |
 diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
-index 58f9db0d2..d6dcf08ff 100644
+index 9de3f3f11..a1c180a62 100644
 --- a/zig/src/server/chat.zig
 +++ b/zig/src/server/chat.zig
-@@ -192,6 +192,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
-         .images = rendered.images,
+@@ -304,6 +304,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+         .audios = rendered.audios,
          .cache_key = rendered.cache_key,
      };
 +    if (@import("server.zig").decisionOf(srv.config, f) != null) return cx.refuse("this model answers decisions only; use POST /v1/decisions or POST /v1/systemone");
-     try request.named(a, @import("server.zig").identityOf(srv.config, f));
-     try srv.checkFeatures(cx, f, input.tools.len > 0, reasoning, rendered.ids, input.tools, &request);
-     server_mod.nameStructure(input.format, &request);
+     // the latest user turn as a memory query, only for an engine serving learning: off, no extra encode
+     if (srv.info.folded_memory and input.prompt == null and !background and !input.own) {
+         if (lastUserText(a, input.messages)) |q_text| {
 diff --git a/zig/src/server/decisions.zig b/zig/src/server/decisions.zig
 index f621ac8f1..1ad86f5f5 100644
 --- a/zig/src/server/decisions.zig
@@ -137,10 +137,10 @@ index 500a8b706..7bd56aa1e 100644
 +    try std.testing.expectEqual(@as(?u8, null), server_mod.decisionOf(config, (try json.parse(a, "{\"model\":\"m-skuld\"}")).ok));
 +}
 diff --git a/zig/src/server/serve.zig b/zig/src/server/serve.zig
-index 0d10756d9..8850ce09a 100644
+index 536b4bd59..d4c594633 100644
 --- a/zig/src/server/serve.zig
 +++ b/zig/src/server/serve.zig
-@@ -168,7 +168,44 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+@@ -188,7 +188,44 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
          };
          identity_ids[i] = ident.id;
      }
@@ -185,8 +185,8 @@ index 0d10756d9..8850ce09a 100644
      var bad_id: []const u8 = "";
      const backgrounds = namedBackgrounds(a, args.name_priority, ids.items, &bad_id) catch |err| switch (err) {
          error.OutOfMemory => return 1,
-@@ -227,6 +264,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
-         .request_log = env(s, "TENSORFOLD_REQUEST_LOG"),
+@@ -258,6 +295,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+         .journal = journal,
          .phase_metrics = if (env(s, "TENSORFOLD_PHASE_METRICS")) |v| std.mem.eql(u8, v, "1") else false,
          .identities = identity_ids[0..listed.len],
 +        .decision_ids = decision_ids.items,
@@ -195,21 +195,10 @@ index 0d10756d9..8850ce09a 100644
          .dashboard = args.dashboard,
          .compact_at = if (args.compact_auto) .{ .auto = {} } else if (args.compact_fraction) |f| .{ .fraction = f } else null,
 diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
-index f4ceb61b1..1efe5403d 100644
+index d191ba872..e7be53c65 100644
 --- a/zig/src/server/server.zig
 +++ b/zig/src/server/server.zig
-@@ -85,6 +85,10 @@ pub const Config = struct {
-     phase_metrics: bool = false,
-     /// TENSORFOLD_IDENTITIES' model ids in order (each in model_ids): a request naming the i-th gets identity i + 1.
-     identities: []const []const u8 = &.{},
-+    /// TENSORFOLD_DECISION_IDS' model ids (each in model_ids): /v1/decisions and /v1/systemone only, through the identity
-+    /// at the same index of `decision_identities` (0 the stock model); a text route refuses them.
-+    decision_ids: []const []const u8 = &.{},
-+    decision_identities: []const u8 = &.{},
-     /// The Spark server's keys in each reply's ``tensorfold`` block (spark_wire.zig): DeepSeek-V4, or TENSORFOLD_WIRE.
-     spark_stats: bool = false,
-     /// Null keeps every reply identical to a server that has no compaction.
-@@ -132,6 +136,19 @@ pub fn nameStructure(format: ?[]const u8, request: *api.Request) void {
+@@ -53,6 +53,19 @@ pub fn nameStructure(format: ?[]const u8, request: *api.Request) void {
      if (request.structure) |*st| st.field = name;
  }
  
@@ -229,11 +218,26 @@ index f4ceb61b1..1efe5403d 100644
  /// The identity the request's model id names, 1..n of Config.identities; 0: the stock model.
  pub fn identityOf(config: Config, f: Value) u8 {
      const m = f.get("model") orelse return 0;
+diff --git a/zig/src/server/server_config.zig b/zig/src/server/server_config.zig
+index 9f676ce63..26605032a 100644
+--- a/zig/src/server/server_config.zig
++++ b/zig/src/server/server_config.zig
+@@ -61,6 +61,10 @@ pub const Config = struct {
+     phase_metrics: bool = false,
+     /// TENSORFOLD_IDENTITIES' model ids in order (each in model_ids): a request naming the i-th gets identity i + 1.
+     identities: []const []const u8 = &.{},
++    /// TENSORFOLD_DECISION_IDS' model ids (each in model_ids): /v1/decisions and /v1/systemone only, through the identity
++    /// at the same index of `decision_identities` (0 the stock model); a text route refuses them.
++    decision_ids: []const []const u8 = &.{},
++    decision_identities: []const u8 = &.{},
+     /// The Spark server's keys in each reply's ``tensorfold`` block (spark_wire.zig): DeepSeek-V4, or TENSORFOLD_WIRE.
+     spark_stats: bool = false,
+     /// Null keeps every reply identical to a server that has no compaction.
 diff --git a/zig/src/server/systemone.zig b/zig/src/server/systemone.zig
-index d2355a15d..06d17afcc 100644
+index b6a47cebf..f28bed906 100644
 --- a/zig/src/server/systemone.zig
 +++ b/zig/src/server/systemone.zig
-@@ -92,14 +92,17 @@ pub fn reply(srv: *Server, cx: *Cx, body: Value) errors.Refused!Value {
+@@ -95,14 +95,17 @@ pub fn reply(srv: *Server, cx: *Cx, body: Value) errors.Refused!Value {
          if (seen.urls.len == 0 and window > 0 and trunk.len + b.len > window) return cx.fail(.context_length, "a decision sequence exceeds the {d}-token context", .{window});
          read += b.len;
      }
@@ -253,7 +257,7 @@ index d2355a15d..06d17afcc 100644
      try out.put(cx.a, "answers", .{ .object = answers });
      try out.put(cx.a, "usage", .{ .object = usage });
      return .{ .object = out };
-@@ -374,7 +377,7 @@ fn questionText(a: Allocator, w: *std.Io.Writer, q: Question, codes: []const Cod
+@@ -377,7 +380,7 @@ fn questionText(a: Allocator, w: *std.Io.Writer, q: Question, codes: []const Cod
  }
  
  /// Each question's option scores (its best form's logit): one packed pass when the engine decides, else a pass each.
@@ -262,7 +266,7 @@ index d2355a15d..06d17afcc 100644
      var labels: std.ArrayList(u32) = .empty;
      const counts = try cx.a.alloc(usize, groups.len);
      for (groups, counts) |g, *n| {
-@@ -386,7 +389,7 @@ fn scoreAll(srv: *Server, cx: *Cx, trunk: api.Decision, branches: []const []cons
+@@ -389,7 +392,7 @@ fn scoreAll(srv: *Server, cx: *Cx, trunk: api.Decision, branches: []const []cons
      }
      const logits = try cx.a.alloc(f64, labels.items.len);
      @memset(logits, 0);
@@ -271,7 +275,7 @@ index d2355a15d..06d17afcc 100644
          var d = trunk;
          d.arena = cx.a;
          d.branches = branches;
-@@ -403,7 +406,7 @@ fn scoreAll(srv: *Server, cx: *Cx, trunk: api.Decision, branches: []const []cons
+@@ -406,7 +409,7 @@ fn scoreAll(srv: *Server, cx: *Cx, trunk: api.Decision, branches: []const []cons
          for (branches, counts) |b, n| {
              const prompt = try std.mem.concat(cx.a, u32, &.{ trunk.trunk, b });
              // a softmax over the options alone: the vocabulary's mass is not read

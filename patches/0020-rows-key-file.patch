@@ -1,0 +1,1191 @@
+diff --git a/docs/api.md b/docs/api.md
+index f461a741f..d3efa203e 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -1654,6 +1654,17 @@ engine closes, at a planned stop (SIGTERM or SIGINT) or an idle unload, it saves
+ within the same disk cap and 20-second stop budget. While other streams run, a queued request whose state is on disk has
+ it read ahead on an I/O thread, as described above.
+ 
++The files on disk hold each state's token ids, so anyone who can read the folder can recover the conversation text.
++To encrypt them, set `TENSORFOLD_ROWS_KEY_FILE` to the path of a file that holds a 256-bit key, either as 32 raw bytes
++or as 64 hex digits, such as the output of `openssl rand -hex 32`. Keep that file readable only by the user that runs
++the server. The store then encrypts every block and state file it writes with AES-256-GCM. The rows and the token ids
++of a file are encrypted separately, each with a new random nonce, and their tags are checked when the file is read
++back. A file that fails this check is deleted with the states that need it, the log names it once, and the turn
++prefills instead. Encrypted states are kept apart from plain ones and from those of other keys, so a server started
++with another key, or with none, does not find them, and the disk cap removes them like any other model's set. If the
++setting names a file that cannot be read, or one that holds the key in neither form, the store refuses to open and the
++error names the setting. Without the setting, the files are written exactly as before.
++
+ Three routes let a client such as the Mac app ask about a conversation. Each takes the body of a chat completion
+ (`messages`, `tools`, `chat_template_kwargs`), renders it as that request would be rendered, and answers on the engine's
+ thread between rounds. A server started without `--prompt-cache-disk DIR` or `--learn-conversations` answers each
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 613bb69cf..9e3a361db 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -255,6 +255,7 @@ reports the setting's own value, does not count as logging.
+ | `TENSORFOLD_RESTORE_PREFETCH` | release, tool, test | other |
+ | `TENSORFOLD_RESTORE_PREFETCH_GIB` | release, tool, test | other |
+ | `TENSORFOLD_RESTORE_PREFETCH_MS` | release, tool, test | other |
++| `TENSORFOLD_ROWS_KEY_FILE` | release, tool, test | loads |
+ | `TENSORFOLD_ROWS_MIN_TOKENS` | release, tool, test | other |
+ | `TENSORFOLD_ROWS_RETURNING` | release, tool, test | other |
+ | `TENSORFOLD_ROWS_SYNC` | release, tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 51e6fc608..70fe81ad4 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -70,6 +70,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TENSORFOLD_UNIFIED_HOST_COUNTS` | Exactly `0` or `1`, checked when the CUDA backend starts. An integrated GPU on Linux admits against `/proc/meminfo` with `1` and against the CUDA pool with `0`; unset, it reads the pool under WSL2 (`WSL_DISTRO_NAME` set) and `/proc/meminfo` otherwise ([Windows](WINDOWS.md)) |
+ | `TENSORFOLD_PROMPT_CACHE_PARTIAL` | Exactly `0` or `1`, checked when the CUDA backend starts; default off ([profiles](profiles.md)) |
+ | `TENSORFOLD_ROWS_RETURNING` | Exactly `0` or `1`, checked when the CUDA backend starts; default off. `1`: `TF_KV_SHARE`'s disk tier writes only states of conversations that came back ([profiles](profiles.md)) |
++| `TENSORFOLD_ROWS_KEY_FILE` | The path of a file that holds a 256-bit key, as 32 raw bytes or 64 hex digits. The prompt states written to disk are then encrypted with it ([API](api.md#conversations-on-disk)). When this is unset or empty, the files are written as before. If the file cannot be read or holds no key in either form, the disk store does not open; the message names this setting but never shows the path or what the file holds |
+ | `TENSORFOLD_DECISION_IDS` | `id=base` entries: decision-only model ids scored through their base model or identity ([api](api.md#decisions)) |
+ | `TENSORFOLD_DECISION_ROWS` | Prompt rows a round decision scores feed while other streams decode; a whole number, default 256 |
+ | `TENSORFOLD_DECISION_SHARE` | The share of the engine's time decision steps take while other streams decode; (0, 1], default 0.1 |
+diff --git a/zig/src/core/rows_all_test.zig b/zig/src/core/rows_all_test.zig
+index 2e5aeb96f..c85807aa4 100644
+--- a/zig/src/core/rows_all_test.zig
++++ b/zig/src/core/rows_all_test.zig
+@@ -27,4 +27,6 @@ test {
+     _ = @import("cache_salt_key.zig"); // and its disk test
+     _ = @import("rows_restore_burst_test.zig");
+     _ = @import("rows_image_note_test.zig");
++    _ = @import("rows_seal.zig");
++    _ = @import("rows_seal_test.zig");
+ }
+diff --git a/zig/src/core/rows_file.zig b/zig/src/core/rows_file.zig
+index f6a2fb218..e008461bb 100644
+--- a/zig/src/core/rows_file.zig
++++ b/zig/src/core/rows_file.zig
+@@ -2,7 +2,9 @@
+ const std = @import("std");
+ const platform = @import("sys");
+ const builtin = @import("builtin");
+-const Name = @import("rows_chain.zig").Name;
++const chain = @import("rows_chain.zig");
++const aead = @import("rows_seal.zig");
++const Name = chain.Name;
+ 
+ const MAGIC: u32 = 0x42524654; // "TFRB"
+ const VERSION: u32 = 1;
+@@ -13,6 +15,9 @@ pub const Stage = []align(alignment) u8;
+ 
+ pub const Kind = enum(u32) { block = 1, state = 2 };
+ 
++/// A trailer flag: the payload and metadata are sealed under TENSORFOLD_ROWS_KEY_FILE's key (bit 0 is a state's own).
++pub const sealed: u32 = 2;
++
+ /// Every file's last 96 bytes: what it is, its sizes and hashes, its name and (a state) its position.
+ pub const Trailer = extern struct {
+     magic: u32 = MAGIC,
+@@ -106,12 +111,18 @@ pub const Writer = struct {
+     io: IO = .{},
+     dest: [1200]u8 = undefined,
+     dest_len: usize = 0,
++    sealing: ?Sealing = null,
++
++    /// A sealed file's key and its payload's stream (its metadata's starts when the trailer is known).
++    const Sealing = struct { key: aead.Key, payload: aead.Stream };
+ 
+-    pub fn open(dir: []const u8, stem: []const u8, ext: []const u8) !Writer {
++    /// `key`: the file is sealed under it; null writes it plain, as the store always has.
++    pub fn open(dir: []const u8, stem: []const u8, ext: []const u8, key: ?aead.Key) !Writer {
+         var w: Writer = .{ .fd = -1 };
+         const t = try path(&w.tmp, dir, stem, ext, true);
+         w.tmp_len = t.len;
+         w.dest_len = (try path(&w.dest, dir, stem, ext, false)).len;
++        try w.startSealing(stem, ext, key);
+         w.fd = platform.c.open(t, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(platform.c.mode_t, 0o600));
+         if (w.fd < 0) return error.RowsWrite;
+         if (builtin.os.tag == .macos) _ = platform.c.fcntl(w.fd, platform.c.F.NOCACHE, @as(c_int, 1));
+@@ -119,10 +130,11 @@ pub const Writer = struct {
+     }
+ 
+     /// A private temporary name remains safe if a timed-out writer outlives its store.
+-    pub fn openUnique(dir: []const u8, stem: []const u8, ext: []const u8, nonce: u64) !Writer {
++    pub fn openUnique(dir: []const u8, stem: []const u8, ext: []const u8, nonce: u64, key: ?aead.Key) !Writer {
+         var w: Writer = .{ .fd = -1 };
+         const d = try path(&w.dest, dir, stem, ext, false);
+         w.dest_len = d.len;
++        try w.startSealing(stem, ext, key);
+         const t = try std.fmt.bufPrintSentinel(&w.tmp, "{s}.{x}.part", .{ d, nonce }, 0);
+         w.tmp_len = t.len;
+         w.fd = platform.c.open(t, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(platform.c.mode_t, 0o600));
+@@ -131,17 +143,38 @@ pub const Writer = struct {
+         return w;
+     }
+ 
++    fn startSealing(w: *Writer, stem: []const u8, ext: []const u8, key: ?aead.Key) !void {
++        const k = key orelse return;
++        const ad = aead.Context.of(stem, ext, .payload, &.{});
++        w.sealing = .{ .key = k, .payload = try .init(&k, ad.bytes()) };
++    }
++
+     fn tmpPath(w: *const Writer) [:0]const u8 {
+         return w.tmp[0..w.tmp_len :0];
+     }
+ 
+-    /// Payload bytes, appended.
++    /// Payload bytes, appended (sealed, they are hashed as they land on disk).
+     pub fn append(w: *Writer, bytes: []const u8) !void {
+-        w.hash.update(bytes);
+-        try put(w.io, w.fd, bytes);
++        if (w.sealing) |*s| try w.sealedPut(&s.payload, bytes, &w.hash) else {
++            w.hash.update(bytes);
++            try put(w.io, w.fd, bytes);
++        }
+         w.payload += bytes.len;
+     }
+ 
++    /// `bytes` encrypted by `s` through a bounce buffer, hashed by `h` and written.
++    fn sealedPut(w: *Writer, s: *aead.Stream, bytes: []const u8, h: *std.hash.Wyhash) !void {
++        var buf: [64 << 10]u8 = undefined;
++        var done: usize = 0;
++        while (done < bytes.len) {
++            const n = @min(buf.len, bytes.len - done);
++            s.update(buf[0..n], bytes[done..][0..n]);
++            h.update(buf[0..n]);
++            try put(w.io, w.fd, buf[0..n]);
++            done += n;
++        }
++    }
++
+     /// The metadata pieces and the trailer, then (a state) fsync, then the rename that makes it a file of the store.
+     pub fn finish(w: *Writer, t: Trailer, pieces: []const []const u8, sync: bool) !u64 {
+         const bytes = try w.seal(t, pieces, sync);
+@@ -155,7 +188,20 @@ pub const Writer = struct {
+         trailer.payload = w.payload;
+         trailer.payload_hash = w.hash.final();
+         var mh = std.hash.Wyhash.init(1);
+-        for (pieces) |m| {
++        if (w.sealing) |*s| {
++            // the metadata, then the envelope, both under the metadata's hash: every byte between payload and trailer
++            trailer.flags |= sealed;
++            const ad = metaContext(std.fs.path.basename(w.dest[0..w.dest_len]), "", trailer);
++            var ms = try aead.Stream.init(&s.key, ad.bytes());
++            for (pieces) |m| {
++                try w.sealedPut(&ms, m, &mh);
++                trailer.meta += m.len;
++            }
++            const env: aead.Envelope = .{ .payload_nonce = s.payload.nonce, .payload_tag = s.payload.final(), .meta_nonce = ms.nonce, .meta_tag = ms.final() };
++            mh.update(std.mem.asBytes(&env));
++            try put(w.io, w.fd, std.mem.asBytes(&env));
++            trailer.meta += @sizeOf(aead.Envelope);
++        } else for (pieces) |m| {
+             mh.update(m);
+             try put(w.io, w.fd, m);
+             trailer.meta += m.len;
+@@ -205,10 +251,24 @@ fn get(fd: c_int, dest: []u8, at: u64) bool {
+     return true;
+ }
+ 
++/// What a sealed file's metadata authenticates: its name, and the trailer's position, block size and flags.
++fn metaContext(stem: []const u8, ext: []const u8, t: Trailer) aead.Context {
++    return aead.Context.of(stem, ext, .meta, &.{ t.at, t.block, t.flags });
++}
++
+ /// An open file of the store and its checked trailer.
+ pub const Opened = struct {
+     fd: c_int,
+     trailer: Trailer,
++    key: ?aead.Key = null, // the store's key, when the file is sealed (open refuses a file sealed or not unlike its store)
++    envelope: aead.Envelope = undefined,
++
++    /// A unit's authenticated context, from the trailer the file carries: a renamed file does not open.
++    fn context(o: *const Opened, unit: enum { payload, meta }) aead.Context {
++        const stem = chain.hex(o.trailer.name);
++        const ext: []const u8 = if (o.trailer.kind == @backingInt(Kind.state)) ".st" else ".blk";
++        return if (unit == .payload) aead.Context.of(&stem, ext, .payload, &.{}) else metaContext(&stem, ext, o.trailer);
++    }
+ 
+     pub fn close(o: *Opened) void {
+         _ = platform.c.close(o.fd);
+@@ -216,8 +276,9 @@ pub const Opened = struct {
+     }
+ };
+ 
+-/// `file` opened past the page cache, its trailer read and checked against its size, kind and (when given) its name.
+-pub fn open(file: [:0]const u8, kind: Kind, name: ?Name) !Opened {
++/// `file` opened past the page cache, its trailer read and checked against its size, kind and (when given) its name;
++/// a store with `key` opens only files sealed (error.RowsKey otherwise), a store without one only plain files.
++pub fn open(file: [:0]const u8, kind: Kind, name: ?Name, key: ?aead.Key) !Opened {
+     var fd: c_int = -1;
+     if (builtin.os.tag == .linux) fd = platform.c.open(file, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .DIRECT = true }, @as(platform.c.mode_t, 0));
+     if (fd < 0) fd = platform.c.open(file, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true }, @as(platform.c.mode_t, 0));
+@@ -239,7 +300,13 @@ pub fn open(file: [:0]const u8, kind: Kind, name: ?Name) !Opened {
+     const sizes = std.math.add(u64, t.payload, t.meta) catch return error.RowsRead;
+     if (sizes != @as(u64, @intCast(end)) - @sizeOf(Trailer)) return error.RowsRead;
+     if (name) |want| if (!std.mem.eql(u8, &want, &t.name)) return error.RowsRead;
+-    return .{ .fd = fd, .trailer = t };
++    if ((t.flags & sealed != 0) != (key != null)) return error.RowsKey;
++    var o: Opened = .{ .fd = fd, .trailer = t, .key = key };
++    if (key != null) {
++        if (t.meta < @sizeOf(aead.Envelope)) return error.RowsRead;
++        if (!readUnaligned(fd, std.mem.asBytes(&o.envelope), sizes - @sizeOf(aead.Envelope))) return error.RowsRead;
++    }
++    return o;
+ }
+ 
+ /// The payload into `into` (aligned reads from offset 0), checked against its hash; the bytes are its first `payload`.
+@@ -257,11 +324,13 @@ pub fn payload(o: *const Opened, into: Stage) ![]u8 {
+         if (next <= done) return error.RowsRead;
+         done = next;
+     }
+-    if (std.hash.Wyhash.hash(0, into[0..@intCast(n)]) != o.trailer.payload_hash) return error.RowsHash;
+-    return into[0..@intCast(n)];
++    const out = into[0..@intCast(n)];
++    if (std.hash.Wyhash.hash(0, out) != o.trailer.payload_hash) return error.RowsHash;
++    if (o.key) |*k| try aead.open(out, o.envelope.payload_nonce, o.envelope.payload_tag, o.context(.payload).bytes(), k);
++    return out;
+ }
+ 
+-/// The metadata (a state's tokens, spans and starts) into `a`'s memory, checked against its hash.
++/// The metadata (a state's tokens, spans and starts) into `a`'s memory, checked against its hash (and opened, sealed).
+ pub fn meta(o: *const Opened, a: std.mem.Allocator) ![]u8 {
+     const m = try a.alloc(u8, @intCast(o.trailer.meta));
+     errdefer a.free(m);
+@@ -269,7 +338,11 @@ pub fn meta(o: *const Opened, a: std.mem.Allocator) ![]u8 {
+     var mh = std.hash.Wyhash.init(1);
+     mh.update(m);
+     if (mh.final() != o.trailer.meta_hash) return error.RowsHash;
+-    return m;
++    const k = o.key orelse return m;
++    const plain = m.len - @sizeOf(aead.Envelope); // open took no sealed file shorter than its envelope
++    const env = std.mem.bytesToValue(aead.Envelope, m[plain..]);
++    try aead.open(m[0..plain], env.meta_nonce, env.meta_tag, o.context(.meta).bytes(), &k);
++    return a.realloc(m, plain);
+ }
+ 
+ /// `dest.len` bytes at `at` of `fd`, through an aligned bounce buffer (O_DIRECT allows no other).
+@@ -321,7 +394,7 @@ test "a block file reads back byte for byte, and a flipped byte, a cut tail or a
+     defer a.free(body);
+     for (body, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+     const name: Name = @splat(5);
+-    var w = try Writer.open(dir, "b", ".blk");
++    var w = try Writer.open(dir, "b", ".blk", null);
+     try w.append(body[0..1000]);
+     try w.append(body[1000..]);
+     const bytes = try w.finish(.{ .kind = @backingInt(Kind.block), .payload = 0, .payload_hash = 0, .name = name }, &.{}, false);
+@@ -332,23 +405,23 @@ test "a block file reads back byte for byte, and a flipped byte, a cut tail or a
+     const s = try stage(a, body.len);
+     defer a.free(s);
+     {
+-        var o = try open(file, .block, name);
++        var o = try open(file, .block, name, null);
+         defer o.close();
+         try std.testing.expectEqualSlices(u8, body, try payload(&o, s));
+     }
+-    try std.testing.expectError(error.RowsRead, open(file, .block, @splat(6)));
+-    try std.testing.expectError(error.RowsRead, open(file, .state, null));
++    try std.testing.expectError(error.RowsRead, open(file, .block, @splat(6), null));
++    try std.testing.expectError(error.RowsRead, open(file, .state, null, null));
+     const fd = platform.c.open(file, .{ .ACCMODE = .RDWR }, @as(platform.c.mode_t, 0));
+     try std.testing.expect(fd >= 0);
+     defer _ = platform.c.close(fd);
+     try std.testing.expectEqual(@as(isize, 1), platform.c.pwrite(fd, "X", 1, 12345));
+     {
+-        var o = try open(file, .block, name);
++        var o = try open(file, .block, name, null);
+         defer o.close();
+         try std.testing.expectError(error.RowsHash, payload(&o, s));
+     }
+     try std.testing.expectEqual(@as(c_int, 0), platform.c.ftruncate(fd, 5000));
+-    try std.testing.expectError(error.RowsRead, open(file, .block, name));
++    try std.testing.expectError(error.RowsRead, open(file, .block, name, null));
+ }
+ 
+ test "a state file's metadata reads back checked, and an aborted write leaves nothing" {
+@@ -358,23 +431,23 @@ test "a state file's metadata reads back checked, and an aborted write leaves no
+     _ = platform.c.mkdir(dir, 0o700);
+     defer _ = platform.c.rmdir(dir);
+     const tokens = [_]u32{ 1, 2, 3, 4, 5 };
+-    var w = try Writer.open(dir, "s", ".st");
++    var w = try Writer.open(dir, "s", ".st", null);
+     try w.append("own bytes");
+     _ = try w.finish(.{ .kind = @backingInt(Kind.state), .payload = 0, .payload_hash = 0, .name = @splat(1), .at = 4 }, &.{std.mem.sliceAsBytes(&tokens)}, true);
+     var buf: [128]u8 = undefined;
+     const file = try path(&buf, dir, "s", ".st", false);
+     defer _ = platform.c.unlink(file);
+-    var o = try open(file, .state, null);
++    var o = try open(file, .state, null, null);
+     defer o.close();
+     try std.testing.expectEqual(@as(u32, 4), o.trailer.at);
+     const m = try meta(&o, a);
+     defer a.free(m);
+     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&tokens), m);
+-    var gone = try Writer.open(dir, "g", ".st");
++    var gone = try Writer.open(dir, "g", ".st", null);
+     try gone.append("half");
+     gone.abort();
+     var part: [128]u8 = undefined;
+-    try std.testing.expectError(error.RowsMissing, open(try path(&part, dir, "g", ".st", true), .state, null));
++    try std.testing.expectError(error.RowsMissing, open(try path(&part, dir, "g", ".st", true), .state, null, null));
+ }
+ 
+ test "a trailer whose two sizes wrap past 2^64 to the file's own size is refused, not read" {
+@@ -383,7 +456,7 @@ test "a trailer whose two sizes wrap past 2^64 to the file's own size is refused
+     _ = platform.c.mkdir(dir, 0o700);
+     defer _ = platform.c.rmdir(dir);
+     const name: Name = @splat(3);
+-    var w = try Writer.open(dir, "w", ".blk");
++    var w = try Writer.open(dir, "w", ".blk", null);
+     try w.append("payload");
+     _ = try w.finish(.{ .kind = @backingInt(Kind.block), .payload = 0, .payload_hash = 0, .name = name }, &.{}, false);
+     var buf: [128]u8 = undefined;
+@@ -399,7 +472,7 @@ test "a trailer whose two sizes wrap past 2^64 to the file's own size is refused
+     t.payload += 1 << 63;
+     t.meta += 1 << 63;
+     try std.testing.expectEqual(@as(isize, @sizeOf(Trailer)), platform.c.pwrite(fd, std.mem.asBytes(&t), @sizeOf(Trailer), at));
+-    try std.testing.expectError(error.RowsRead, open(file, .block, name));
++    try std.testing.expectError(error.RowsRead, open(file, .block, name, null));
+ }
+ 
+ test "a file shortened after open stops its payload or metadata read with RowsRead, off or on a 4 KiB boundary" {
+@@ -417,13 +490,13 @@ test "a file shortened after open stops its payload or metadata read with RowsRe
+     defer a.free(s);
+     // the metadata runs from 70000 to 82000: two cuts in the payload, two in the metadata
+     for ([_]u64{ 50_001, 12 * 4096, 75_001, 19 * 4096 }) |cut| {
+-        var w = try Writer.open(dir, "c", ".st");
++        var w = try Writer.open(dir, "c", ".st", null);
+         try w.append(body);
+         _ = try w.finish(.{ .kind = @backingInt(Kind.state), .payload = 0, .payload_hash = 0, .name = @splat(2) }, &.{std.mem.sliceAsBytes(&tokens)}, false);
+         var buf: [128]u8 = undefined;
+         const file = try path(&buf, dir, "c", ".st", false);
+         defer _ = platform.c.unlink(file);
+-        var o = try open(file, .state, null);
++        var o = try open(file, .state, null, null);
+         defer o.close();
+         const fd = platform.c.open(file, .{ .ACCMODE = .RDWR }, @as(platform.c.mode_t, 0));
+         try std.testing.expect(fd >= 0);
+diff --git a/zig/src/core/rows_io.zig b/zig/src/core/rows_io.zig
+index 129869a84..6437fec1f 100644
+--- a/zig/src/core/rows_io.zig
++++ b/zig/src/core/rows_io.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ const platform = @import("sys");
+ const file = @import("rows_file.zig");
+ const chain = @import("rows_chain.zig");
++const seal = @import("rows_seal.zig");
+ const Span = @import("cache_modes.zig").Span;
+ const Want = @import("rows_write_sync.zig").Want;
+ pub const allocator = std.heap.page_allocator;
+@@ -54,6 +55,7 @@ pub const Promised = std.AutoHashMapUnmanaged(chain.Stem, void);
+ pub const Worker = struct {
+     dir: [:0]u8,
+     io: file.IO,
++    key: ?seal.Key,
+     limit: u64,
+     used: u64 = 0,
+     slots: [max_jobs]?*Job = @splat(null),
+@@ -64,12 +66,12 @@ pub const Worker = struct {
+     refs: std.atomic.Value(u32) = .init(2),
+     thread: std.Thread,
+ 
+-    pub fn open(dir: []const u8, limit: u64, io: file.IO) !*Worker {
++    pub fn open(dir: []const u8, limit: u64, io: file.IO, key: ?seal.Key) !*Worker {
+         const w = try allocator.create(Worker);
+         errdefer allocator.destroy(w);
+         const owned = try allocator.dupeSentinel(u8, dir, 0);
+         errdefer allocator.free(owned);
+-        w.* = .{ .dir = owned, .io = io, .limit = limit, .thread = undefined };
++        w.* = .{ .dir = owned, .io = io, .key = key, .limit = limit, .thread = undefined };
+         w.thread = try std.Thread.spawn(.{}, run, .{w});
+         return w;
+     }
+@@ -244,7 +246,7 @@ pub const Worker = struct {
+         for (j.files) |*f| {
+             if (!w.valid(j)) return error.Cancelled;
+             const ext: []const u8 = if (f.trailer.kind == @backingInt(file.Kind.state)) ".st" else ".blk";
+-            f.writer = try file.Writer.openUnique(w.dir, &chain.hex(f.trailer.name), ext, j.id);
++            f.writer = try file.Writer.openUnique(w.dir, &chain.hex(f.trailer.name), ext, j.id, w.key);
+             const out = &f.writer.?;
+             out.io = w.io;
+             var off: usize = 0;
+@@ -256,7 +258,7 @@ pub const Worker = struct {
+             }
+             if (!w.valid(j)) return error.Cancelled;
+             f.bytes = try out.seal(f.trailer, f.meta, true);
+-            if (j.verify) try verifyFile(f);
++            if (j.verify) try if (w.key) |k| verifySealed(f, k) else verifyFile(f);
+         }
+         if (!w.valid(j)) return error.Cancelled;
+     }
+@@ -298,7 +300,7 @@ pub fn wallMs() i64 {
+ fn verifyFile(f: *const File) !void {
+     const w = &f.writer.?;
+     const path = w.tmp[0..w.tmp_len :0];
+-    var o = file.open(path, if (f.trailer.kind == @backingInt(file.Kind.state)) .state else .block, f.trailer.name) catch return error.VerifyFailed;
++    var o = file.open(path, if (f.trailer.kind == @backingInt(file.Kind.state)) .state else .block, f.trailer.name, null) catch return error.VerifyFailed;
+     defer o.close();
+     var expected = f.trailer;
+     expected.payload = f.payload.len;
+@@ -318,6 +320,26 @@ fn verifyFile(f: *const File) !void {
+     for (f.meta) |m| try compare(fd, m, &offset);
+ }
+ 
++/// A sealed file read back as the store reads it, its plaintext compared with what was staged.
++fn verifySealed(f: *const File, key: seal.Key) !void {
++    const w = &f.writer.?;
++    var o = file.open(w.tmp[0..w.tmp_len :0], if (f.trailer.kind == @backingInt(file.Kind.state)) .state else .block, f.trailer.name, key) catch return error.VerifyFailed;
++    defer o.close();
++    if (o.trailer.payload != f.payload.len) return error.VerifyFailed;
++    const stage = try file.stage(allocator, f.payload.len);
++    defer allocator.free(stage);
++    const got = file.payload(&o, stage) catch return error.VerifyFailed;
++    if (!std.mem.eql(u8, got, f.payload)) return error.VerifyFailed;
++    const m = file.meta(&o, allocator) catch return error.VerifyFailed;
++    defer allocator.free(m);
++    var at: usize = 0;
++    for (f.meta) |piece| {
++        if (m.len - at < piece.len or !std.mem.eql(u8, m[at..][0..piece.len], piece)) return error.VerifyFailed;
++        at += piece.len;
++    }
++    if (at != m.len) return error.VerifyFailed;
++}
++
+ fn compare(fd: c_int, bytes: []const u8, offset: *u64) !void {
+     var buf: [64 << 10]u8 = undefined;
+     var done: usize = 0;
+@@ -348,7 +370,7 @@ fn job(id: u64, wants: []Want, files: []File) Job {
+ }
+ 
+ fn threadless() Worker {
+-    return .{ .dir = undefined, .io = .{}, .limit = 1 << 20, .thread = undefined };
++    return .{ .dir = undefined, .io = .{}, .key = null, .limit = 1 << 20, .thread = undefined };
+ }
+ 
+ test "rows io: jobs are run and taken in the order they were staged, whatever slot each holds" {
+diff --git a/zig/src/core/rows_prefetch.zig b/zig/src/core/rows_prefetch.zig
+index 72c713706..889f753be 100644
+--- a/zig/src/core/rows_prefetch.zig
++++ b/zig/src/core/rows_prefetch.zig
+@@ -140,6 +140,7 @@ pub const Prefetch = struct {
+     limits: Limits,
+     dir: [:0]u8,
+     block: u32,
++    key: ?@import("rows_seal.zig").Key = null, // the store's, when its files are sealed
+     mutex: std.Io.Mutex = .init,
+     cond: std.Io.Condition = .init,
+     reads: std.ArrayList(*Read) = .empty,
+@@ -389,7 +390,7 @@ pub fn make(r: *Rows, _: std.Io, limits: Limits) !*Prefetch {
+     const a = write.io.allocator;
+     const f = try a.create(Prefetch);
+     errdefer a.destroy(f);
+-    f.* = .{ .gpa = a, .io = undefined, .limits = limits, .dir = try a.dupeSentinel(u8, r.dir, 0), .block = r.keying.block };
++    f.* = .{ .gpa = a, .io = undefined, .limits = limits, .dir = try a.dupeSentinel(u8, r.dir, 0), .block = r.keying.block, .key = r.key };
+     f.io = f.owned_io.io();
+     r.fetch = f;
+     return f;
+@@ -435,7 +436,7 @@ pub fn readFiles(f: *Prefetch, rd: *Read) anyerror!void {
+         if (rd.cancel.load(.acquire)) return error.Cancelled;
+         var buf: [1200]u8 = undefined;
+         const path = try file.path(&buf, f.dir, &chain.hex(p.name), ext(p.kind), false);
+-        var o = try file.open(path, p.kind, p.name);
++        var o = try file.open(path, p.kind, p.name, f.key);
+         defer o.close();
+         if (o.trailer.payload != p.len or o.trailer.block != f.block or o.trailer.at != p.at) return error.RowsRead;
+         const span = std.mem.alignForward(u64, p.len, file.alignment);
+diff --git a/zig/src/core/rows_read.zig b/zig/src/core/rows_read.zig
+index 129a86b22..8a3d00295 100644
+--- a/zig/src/core/rows_read.zig
++++ b/zig/src/core/rows_read.zig
+@@ -42,7 +42,7 @@ fn one(r: *Rows, name: Name, kind: file.Kind, ext: []const u8, at: u32, ranges:
+     const n = image.total(ranges);
+     var buf: [1200]u8 = undefined;
+     const p = try file.path(&buf, r.dir, &chain.hex(name), ext, false);
+-    var o = file.open(p, kind, name) catch |err| return bad(r, name, ext, err);
++    var o = file.open(p, kind, name, r.key) catch |err| return bad(r, name, ext, err);
+     defer o.close();
+     if (o.trailer.payload != n or o.trailer.block != r.keying.block or o.trailer.at != at) return bad(r, name, ext, error.RowsRead);
+     const stage = try r.staged(n);
+@@ -67,7 +67,10 @@ fn scatter(r: *Rows, name: Name, ext: []const u8, saved: pc.Saved, ranges: []con
+ /// A file that failed its checks deleted, with every state that names it; the error passed on.
+ fn bad(r: *Rows, name: Name, ext: []const u8, err: anyerror) anyerror {
+     r.counts.failed += 1;
+-    pc.note("imprint: a disk {s} failed its check ({s}); it and the states naming it are forgotten", .{ if (std.mem.eql(u8, ext, ".blk")) "block" else "state", @errorName(err) });
++    const what = if (std.mem.eql(u8, ext, ".blk")) "block" else "state";
++    if (err == error.RowsAuth) {
++        pc.note("imprint: disk {s} {s}{s} failed authentication (altered, or sealed under another key); it and the states naming it are forgotten", .{ what, chain.hex(name), ext });
++    } else pc.note("imprint: a disk {s} failed its check ({s}); it and the states naming it are forgotten", .{ what, @errorName(err) });
+     write.fence(r);
+     rows_store.unlinkName(r.dir, name, ext);
+     if (std.mem.eql(u8, ext, ".blk")) _ = r.blocks.remove(chain.stem(name));
+@@ -97,7 +100,7 @@ fn present(r: *Rows, i: usize) !void {
+     const st = r.states.items[i];
+     var buf: [1200]u8 = undefined;
+     const p = try file.path(&buf, r.dir, &chain.hex(st.name), ".st", false);
+-    var o = file.open(p, .state, st.name) catch |err| return bad(r, st.name, ".st", err);
++    var o = file.open(p, .state, st.name, r.key) catch |err| return bad(r, st.name, ".st", err);
+     defer o.close();
+     if (o.trailer.block != r.keying.block or o.trailer.at != st.at) return bad(r, st.name, ".st", error.RowsRead);
+ }
+diff --git a/zig/src/core/rows_scale_fixture.zig b/zig/src/core/rows_scale_fixture.zig
+index abb53838c..c7c19750a 100644
+--- a/zig/src/core/rows_scale_fixture.zig
++++ b/zig/src/core/rows_scale_fixture.zig
+@@ -43,7 +43,7 @@ pub const Fixture = struct {
+             x.f.build(64, payload);
+             const name = rows.chain.state(r.keying, &tokens, &.{}, &.{}, 64);
+             const stem = std.fmt.bytesToHex(rows.chain.stem(name), .lower);
+-            var w = try rows.file.Writer.open(r.dir, &stem, ".st");
++            var w = try rows.file.Writer.open(r.dir, &stem, ".st", r.key);
+             errdefer w.abort();
+             try w.append(payload);
+             const counts: [3]u32 = .{ 65, 0, 0 };
+diff --git a/zig/src/core/rows_seal.zig b/zig/src/core/rows_seal.zig
+new file mode 100644
+index 000000000..88d496247
+--- /dev/null
++++ b/zig/src/core/rows_seal.zig
+@@ -0,0 +1,234 @@
++//! TENSORFOLD_ROWS_KEY_FILE: the disk tier's files sealed with AES-256-GCM, a fresh random nonce for each unit.
++const std = @import("std");
++const platform = @import("sys");
++const Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
++const Aes = std.crypto.core.aes.Aes256;
++const Ghash = std.crypto.onetimeauth.Ghash;
++
++pub const setting = "TENSORFOLD_ROWS_KEY_FILE";
++pub const Key = [Gcm.key_length]u8;
++pub const Nonce = [Gcm.nonce_length]u8;
++pub const Tag = [Gcm.tag_length]u8;
++
++/// What a sealed file holds between its metadata and its trailer: the payload's nonce and tag, then the metadata's.
++pub const Envelope = extern struct { payload_nonce: Nonce, payload_tag: Tag, meta_nonce: Nonce, meta_tag: Tag };
++
++comptime {
++    std.debug.assert(@sizeOf(Envelope) == 56);
++}
++
++/// What the store's directory is keyed by: the first 8 bytes of the key's SHA-256, never the key.
++pub fn fingerprint(k: *const Key) [8]u8 {
++    var d: [32]u8 = undefined;
++    std.crypto.hash.sha2.Sha256.hash(k, &d, .{});
++    return d[0..8].*;
++}
++
++/// What a unit authenticates beside its bytes: its file's stem and extension, which unit, and (the metadata) the
++/// trailer's position, block size and flags, so a sealed file moved under another name or retagged does not open.
++pub const Context = struct {
++    buf: [64]u8 = undefined,
++    len: usize = 0,
++
++    pub fn of(stem: []const u8, ext: []const u8, unit: enum { payload, meta }, tail: []const u32) Context {
++        var c: Context = .{};
++        for ([_][]const u8{ stem, ext, if (unit == .payload) "p" else "m", std.mem.sliceAsBytes(tail) }) |part| {
++            @memcpy(c.buf[c.len..][0..part.len], part);
++            c.len += part.len;
++        }
++        return c;
++    }
++
++    pub fn bytes(c: *const Context) []const u8 {
++        return c.buf[0..c.len];
++    }
++};
++
++/// AES-256-GCM over a unit that arrives in pieces of any size: the same bytes and tag as one `Gcm.encrypt` call.
++pub const Stream = struct {
++    aes: std.crypto.core.aes.AesEncryptCtx(Aes),
++    mac: Ghash,
++    mask: [16]u8, // the first counter block encrypted: what the tag is xored with
++    next: u128, // the counter block the next keystream block comes from
++    pad: [16]u8 = undefined, // the keystream block under way, its last `left` bytes unused
++    left: u8 = 0,
++    ad_len: u64,
++    len: u64 = 0,
++    nonce: Nonce,
++
++    /// A unit under a fresh nonce from the OS's secure source (no process state: a forked writer repeats none).
++    pub fn init(key: *const Key, ad: []const u8) std.Io.RandomSecureError!Stream {
++        var nonce: Nonce = undefined;
++        try std.Io.Threaded.global_single_threaded.io().randomSecure(&nonce);
++        return withNonce(key, ad, nonce);
++    }
++
++    fn withNonce(key: *const Key, ad: []const u8, nonce: Nonce) Stream {
++        const aes = Aes.initEnc(key.*);
++        var h: [16]u8 = undefined;
++        aes.encrypt(&h, &@splat(0));
++        var j: [16]u8 = undefined;
++        j[0..12].* = nonce;
++        std.mem.writeInt(u32, j[12..16], 1, .big);
++        var s: Stream = .{ .aes = aes, .mac = Ghash.init(&h), .mask = undefined, .next = std.mem.readInt(u128, &j, .big) + 1, .ad_len = ad.len, .nonce = nonce };
++        aes.encrypt(&s.mask, &j);
++        s.mac.update(ad);
++        s.mac.pad();
++        return s;
++    }
++
++    /// `src` encrypted into `dst` (as long), continuing the unit.
++    pub fn update(s: *Stream, dst: []u8, src: []const u8) void {
++        std.debug.assert(dst.len == src.len);
++        var i: usize = 0;
++        while (s.left > 0 and i < src.len) : (i += 1) {
++            dst[i] = src[i] ^ s.pad[16 - s.left];
++            s.left -= 1;
++        }
++        const whole = (src.len - i) / 16 * 16;
++        if (whole > 0) {
++            var iv: [16]u8 = undefined;
++            std.mem.writeInt(u128, &iv, s.next, .big);
++            std.crypto.core.modes.ctr(@TypeOf(s.aes), s.aes, dst[i..][0..whole], src[i..][0..whole], iv, .big);
++            s.next +%= whole / 16;
++            i += whole;
++        }
++        if (i < src.len) {
++            var iv: [16]u8 = undefined;
++            std.mem.writeInt(u128, &iv, s.next, .big);
++            s.aes.encrypt(&s.pad, &iv);
++            s.next +%= 1;
++            s.left = 16;
++            for (dst[i..], src[i..]) |*d, x| {
++                d.* = x ^ s.pad[16 - s.left];
++                s.left -= 1;
++            }
++        }
++        s.mac.update(dst);
++        s.len += src.len;
++    }
++
++    pub fn final(s: *Stream) Tag {
++        s.mac.pad();
++        var lengths: [16]u8 = undefined;
++        std.mem.writeInt(u64, lengths[0..8], s.ad_len * 8, .big);
++        std.mem.writeInt(u64, lengths[8..16], s.len * 8, .big);
++        s.mac.update(&lengths);
++        var tag: Tag = undefined;
++        s.mac.final(&tag);
++        for (&tag, s.mask) |*t, m| t.* ^= m;
++        return tag;
++    }
++};
++
++/// A sealed unit opened in place: `bytes` become the plaintext, or error.RowsAuth (their contents then undefined).
++pub fn open(bytes: []u8, nonce: Nonce, tag: Tag, ad: []const u8, key: *const Key) error{RowsAuth}!void {
++    Gcm.decrypt(bytes, bytes, tag, ad, nonce, key.*) catch return error.RowsAuth;
++}
++
++/// TENSORFOLD_ROWS_KEY_FILE's key, null when unset or blank; a set file that holds no key refuses the disk tier.
++pub fn fromEnv() error{RowsKeyFile}!?Key {
++    return load(if (platform.c.getenv(setting)) |v| std.mem.span(v) else null);
++}
++
++/// The key in the file `raw` names: exactly 32 raw bytes, or 64 hex digits once surrounding whitespace is trimmed.
++pub fn load(raw: ?[]const u8) error{RowsKeyFile}!?Key {
++    const path = (platform.environment.path(setting, raw) catch return refuse("is not a path: it holds control characters", .{})) orelse return null;
++    var pbuf: [4096]u8 = undefined;
++    const p = std.fmt.bufPrintSentinel(&pbuf, "{s}", .{path}, 0) catch return refuse("names a path longer than {d} bytes", .{pbuf.len - 1});
++    const fd = platform.c.open(p, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(platform.c.mode_t, 0));
++    if (fd < 0) return refuse("names a file that cannot be opened", .{});
++    defer _ = platform.c.close(fd);
++    var secret: [256]u8 = undefined;
++    defer std.crypto.secureZero(u8, &secret);
++    var got: usize = 0;
++    while (got < secret.len) {
++        const n = platform.c.read(fd, secret[got..].ptr, secret.len - got);
++        if (n < 0 and platform.c.errno(n) == .INTR) continue;
++        if (n < 0) return refuse("names a file that cannot be read", .{});
++        if (n == 0) break;
++        got += @intCast(n);
++    }
++    var key: Key = undefined;
++    const text = std.mem.trim(u8, secret[0..got], " \t\r\n");
++    if (text.len == 64) {
++        if (std.fmt.hexToBytes(&key, text)) |_| return key else |_| {}
++    }
++    if (got == key.len) return secret[0..key.len].*;
++    return refuse("names a file that holds neither 32 raw key bytes nor 64 hex digits; write one with openssl rand -hex 32", .{});
++}
++
++fn refuse(comptime why: []const u8, args: anytype) error{RowsKeyFile} {
++    if (!@import("builtin").is_test) std.log.err(setting ++ " " ++ why ++ "; the disk tier does not start", args);
++    return error.RowsKeyFile;
++}
++
++const testing = std.testing;
++
++test "rows seal: a unit streamed in uneven pieces is the bytes and tag of one Aes256Gcm call, and opens back" {
++    const key: Key = @splat(0x42);
++    const nonce: Nonce = @splat(7);
++    var m: [1000]u8 = undefined;
++    for (&m, 0..) |*b, i| b.* = @truncate(i *% 13 +% 5);
++    var want: [m.len]u8 = undefined;
++    var want_tag: Tag = undefined;
++    Gcm.encrypt(&want, &want_tag, &m, "ad", nonce, key);
++    for ([_][]const usize{ &.{1000}, &.{ 1, 15, 16, 17, 500, 451 }, &.{ 7, 9, 0, 3, 981 }, &.{ 256, 256, 488 } }) |cuts| {
++        var s = Stream.withNonce(&key, "ad", nonce);
++        var got: [m.len]u8 = undefined;
++        var at: usize = 0;
++        for (cuts) |n| {
++            s.update(got[at..][0..n], m[at..][0..n]);
++            at += n;
++        }
++        try testing.expectEqualSlices(u8, &want, &got);
++        try testing.expectEqualSlices(u8, &want_tag, &s.final());
++        try open(&got, nonce, want_tag, "ad", &key);
++        try testing.expectEqualSlices(u8, &m, &got);
++    }
++    var bad = want;
++    try testing.expectError(error.RowsAuth, open(&bad, nonce, want_tag, "other", &key));
++    bad = want;
++    bad[500] ^= 1;
++    try testing.expectError(error.RowsAuth, open(&bad, nonce, want_tag, "ad", &key));
++}
++
++test "rows seal: two streams under one key take different nonces" {
++    const key: Key = @splat(1);
++    var a = try Stream.init(&key, "");
++    var b = try Stream.init(&key, "");
++    try testing.expect(!std.mem.eql(u8, &a.nonce, &b.nonce));
++    _ = a.final();
++    _ = b.final();
++}
++
++test "rows seal: a key file holds 32 raw bytes or 64 hex digits; anything else, or a missing file, is refused" {
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
++    var want: Key = undefined;
++    _ = try std.fmt.hexToBytes(&want, hex);
++    const raw: Key = @splat('\n'); // raw bytes are taken whole, never trimmed
++    const cases = [_]struct { data: []const u8, ok: ?Key }{
++        .{ .data = hex, .ok = want },
++        .{ .data = "  " ++ hex ++ "\n", .ok = want },
++        .{ .data = &raw, .ok = raw },
++        .{ .data = hex[0..63], .ok = null },
++        .{ .data = hex[0..62] ++ "zz", .ok = null },
++        .{ .data = raw[0..31], .ok = null },
++        .{ .data = "", .ok = null },
++        .{ .data = hex ++ hex, .ok = null },
++    };
++    for (cases, 0..) |c, i| {
++        var name_buf: [16]u8 = undefined;
++        const name = try std.fmt.bufPrint(&name_buf, "k{d}", .{i});
++        try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = c.data });
++        var buf: [256]u8 = undefined;
++        const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, name });
++        if (c.ok) |k| try testing.expectEqualSlices(u8, &k, &(try load(path)).?) else try testing.expectError(error.RowsKeyFile, load(path));
++    }
++    try testing.expectError(error.RowsKeyFile, load("/nonexistent/tf-rows-key"));
++    try testing.expectError(error.RowsKeyFile, load("/tmp/key\nfile"));
++    try testing.expectEqual(@as(?Key, null), try load(null));
++    try testing.expectEqual(@as(?Key, null), try load(" "));
++}
+diff --git a/zig/src/core/rows_seal_test.zig b/zig/src/core/rows_seal_test.zig
+new file mode 100644
+index 000000000..555e29757
+--- /dev/null
++++ b/zig/src/core/rows_seal_test.zig
+@@ -0,0 +1,239 @@
++//! TENSORFOLD_ROWS_KEY_FILE: sealed states read back equal under their key, are never found under another key or none,
++//! and an altered one is a miss; a store without a key writes its files as it always has.
++const std = @import("std");
++const platform = @import("sys");
++const pc = @import("prompt_cache.zig");
++const rows = @import("rows_store.zig");
++const note = @import("prompt_cache_note.zig");
++const waits = @import("rows_test_wait.zig");
++const Fake = @import("rows_fake.zig").Fake;
++const fresh = @import("rows_fake.zig").fresh;
++const rmTree = @import("prompt_imprint_test.zig").rmTree;
++const Key = rows.seal.Key;
++const t = std.testing;
++const gpa = t.allocator;
++
++const rules: pc.Rules = .{ .lookahead = 1, .min_prompt = 0, .min_gap = 1 };
++const key_a: Key = @splat(0xa1);
++const key_b: Key = @splat(0xb2);
++
++fn root(a: std.mem.Allocator, tag: []const u8) ![]u8 {
++    const tmp = if (platform.c.getenv("TMPDIR")) |p| std.mem.span(p) else ".";
++    return std.fmt.allocPrint(a, "{s}/tf-rows-seal-{s}-{d}", .{ tmp, tag, platform.c.getpid() });
++}
++
++fn options(dir: []const u8, key: ?Key, sync: bool) rows.Options {
++    return .{ .sync_writes = sync, .root = dir, .identity = 7, .cap = 1 << 34, .floor = 0, .daily = 1 << 40, .lookahead = 1, .key = key };
++}
++
++/// A conversation of 1500 tokens whose state at 1400 is kept, and its next turn, which resumes there when it can.
++fn turns(a: std.mem.Allocator) ![2][]u32 {
++    const one = try a.alloc(u32, 1500);
++    for (one, 0..) |*x, i| x.* = @intCast(0x5ea1_0000 + i);
++    return .{ one, try std.mem.concat(a, u32, &.{ one[0..1401], &[_]u32{ 9, 8, 7, 6 } }) };
++}
++
++const Turn = struct { from: u32, sum: u64, ok: bool, states: usize };
++
++/// One request on a new store under `key` (its plan, a pass, its states written); where it resumed and what it saw.
++fn request(a: std.mem.Allocator, dir: []const u8, key: ?Key, sync: bool, p: []const u32, history: u32) !Turn {
++    var f: Fake = .{ .gpa = gpa };
++    const r = try rows.Rows.open(gpa, f.snapshots(), options(dir, key, sync));
++    defer r.deinit();
++    r.verify = true; // TF_IMPRINT_VERIFY: each write read back through the seal and compared
++    var s = pc.Store.init(gpa, f.snapshots(), rules, 1 << 30);
++    defer s.deinit();
++    s.disk = r;
++    const states = r.states.items.len;
++    f.prompt = p;
++    const plan = try s.begin(a, p, history, &.{}, f.starts, null, f.spans);
++    const sum = f.pass(&s, plan);
++    try waits.published(r);
++    try t.expectEqual(@as(u64, 0), r.counts.differed);
++    try t.expectEqual(@as(u64, 0), r.counts.skipped);
++    return .{ .from = plan.from, .sum = sum, .ok = f.restored_ok, .states = states };
++}
++
++const Seen = struct { files: usize = 0, found: usize = 0, sealed: usize = 0 };
++
++/// Every file under `dir` with extension `ext`: whether `needle` is in its bytes, and whether its trailer says sealed.
++fn scan(dir: [:0]const u8, ext: []const u8, needle: []const u8) !Seen {
++    var out: Seen = .{};
++    const d = platform.c.opendir(dir) orelse return error.NoDir;
++    defer _ = platform.c.closedir(d);
++    while (platform.c.readdir(d)) |ent| {
++        const name = std.mem.sliceTo(&ent.name, 0);
++        if (!std.mem.endsWith(u8, name, ext)) continue;
++        var buf: [1400]u8 = undefined;
++        const bytes = try readAll(try std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir, name }, 0));
++        defer gpa.free(bytes);
++        const trailer = std.mem.bytesToValue(rows.file.Trailer, bytes[bytes.len - @sizeOf(rows.file.Trailer) ..]);
++        out.files += 1;
++        out.found += @intFromBool(std.mem.indexOf(u8, bytes, needle) != null);
++        out.sealed += @intFromBool(trailer.flags & rows.file.sealed != 0);
++    }
++    return out;
++}
++
++fn readAll(p: [:0]const u8) ![]u8 {
++    const fd = platform.c.open(p, .{ .ACCMODE = .RDONLY }, @as(platform.c.mode_t, 0));
++    if (fd < 0) return error.OpenFailed;
++    defer _ = platform.c.close(fd);
++    const end = platform.c.lseek(fd, 0, platform.c.SEEK.END);
++    const out = try gpa.alloc(u8, @intCast(end));
++    errdefer gpa.free(out);
++    if (platform.c.pread(fd, out.ptr, out.len, 0) != end) return error.ReadFailed;
++    return out;
++}
++
++/// The directory a store of identity 7 under `key` uses beneath `dir`.
++fn storeDir(dir: []const u8, key: ?Key) ![:0]u8 {
++    var f: Fake = .{ .gpa = gpa };
++    const r = try rows.Rows.open(gpa, f.snapshots(), options(dir, key, true));
++    defer r.deinit();
++    return gpa.dupeSentinel(u8, r.dir, 0);
++}
++
++test "rows sealed: a state written under a key reads back equal, by either writer, its tokens nowhere in plain text" {
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const conv = try turns(a);
++    for ([_]bool{ true, false }) |sync| {
++        const dir = try root(a, if (sync) "trip-sync" else "trip-async");
++        defer rmTree(dir);
++        _ = try request(a, dir, key_a, sync, conv[0], 1400);
++        const got = try request(a, dir, key_a, sync, conv[1], 1404);
++        try t.expectEqual(@as(usize, 1), got.states);
++        try t.expectEqual(@as(u32, 1400), got.from);
++        try t.expect(got.ok);
++        try t.expectEqual(fresh(conv[1]), got.sum);
++        const sd = try storeDir(dir, key_a);
++        defer gpa.free(sd);
++        const needle = std.mem.sliceAsBytes(conv[0][0..8]);
++        for ([_][]const u8{ ".st", ".blk" }) |ext| {
++            const seen = try scan(sd, ext, needle);
++            try t.expect(seen.files > 0);
++            try t.expectEqual(seen.files, seen.sealed);
++            try t.expectEqual(@as(usize, 0), seen.found);
++        }
++    }
++}
++
++test "rows sealed: another key, or none, finds no state; the state stays for its own key" {
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const conv = try turns(a);
++    const dir = try root(a, "other");
++    defer rmTree(dir);
++    _ = try request(a, dir, key_a, true, conv[0], 1400);
++    for ([_]?Key{ key_b, null }) |key| {
++        var f: Fake = .{ .gpa = gpa };
++        const r = try rows.Rows.open(gpa, f.snapshots(), options(dir, key, true));
++        defer r.deinit();
++        try t.expectEqual(@as(usize, 0), r.states.items.len);
++    }
++    const again = try request(a, dir, key_a, true, conv[1], 1404);
++    try t.expectEqual(@as(u32, 1400), again.from);
++    try t.expect(!std.mem.eql(u8, &rows.seal.fingerprint(&key_a), &rows.seal.fingerprint(&key_b)));
++}
++
++test "rows sealed: a block altered past its hash fails authentication, is named once and is a miss, not a crash" {
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const conv = try turns(a);
++    const dir = try root(a, "altered");
++    defer rmTree(dir);
++    _ = try request(a, dir, key_a, true, conv[0], 1400);
++    const sd = try storeDir(dir, key_a);
++    defer gpa.free(sd);
++    // every block flipped once with its payload hash made to match: only the seal can tell
++    const d = platform.c.opendir(sd) orelse return error.NoDir;
++    var altered: usize = 0;
++    while (platform.c.readdir(d)) |ent| {
++        const name = std.mem.sliceTo(&ent.name, 0);
++        if (!std.mem.endsWith(u8, name, ".blk")) continue;
++        var buf: [1400]u8 = undefined;
++        const p = try std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ sd, name }, 0);
++        const bytes = try readAll(p);
++        defer gpa.free(bytes);
++        const at = bytes.len - @sizeOf(rows.file.Trailer);
++        var tr = std.mem.bytesToValue(rows.file.Trailer, bytes[at..]);
++        bytes[100] ^= 0x40;
++        tr.payload_hash = std.hash.Wyhash.hash(0, bytes[0..@intCast(tr.payload)]);
++        @memcpy(bytes[at..], std.mem.asBytes(&tr));
++        const fd = platform.c.open(p, .{ .ACCMODE = .WRONLY }, @as(platform.c.mode_t, 0));
++        defer _ = platform.c.close(fd);
++        try t.expectEqual(@as(isize, @intCast(bytes.len)), platform.c.pwrite(fd, bytes.ptr, bytes.len, 0));
++        altered += 1;
++    }
++    _ = platform.c.closedir(d);
++    try t.expect(altered > 0);
++    var heard: note.Heard = .{};
++    note.sink = &heard;
++    defer note.sink = null;
++    const got = try request(a, dir, key_a, true, conv[1], 1404);
++    try t.expectEqual(@as(usize, 1), got.states);
++    try t.expectEqual(@as(u32, 0), got.from); // prefilled from the start
++    try t.expectEqual(fresh(conv[1]), got.sum);
++    try t.expectEqual(@as(usize, 1), std.mem.count(u8, heard.text(), "failed authentication"));
++    try t.expect(std.mem.indexOf(u8, heard.text(), ".blk failed authentication") != null);
++}
++
++test "rows sealed: without a key the store keeps its old directory and writes plain files" {
++    _ = platform.env.unsetenv(rows.seal.setting);
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const conv = try turns(a);
++    const dir = try root(a, "plain");
++    defer rmTree(dir);
++    _ = try request(a, dir, null, true, conv[0], 1400);
++    const sd = try storeDir(dir, null);
++    defer gpa.free(sd);
++    var h = std.hash.Wyhash.init(0x726f7773);
++    h.update(std.mem.asBytes(&@as(u64, 7)));
++    var want: [64]u8 = undefined;
++    try t.expect(std.mem.endsWith(u8, sd, try std.fmt.bufPrint(&want, "/{x:0>16}", .{h.final()})));
++    const sealed_dir = try storeDir(dir, key_a);
++    defer gpa.free(sealed_dir);
++    try t.expect(!std.mem.eql(u8, sd, sealed_dir));
++    const seen = try scan(sd, ".st", std.mem.sliceAsBytes(conv[0][0..8]));
++    try t.expectEqual(@as(usize, 1), seen.files);
++    try t.expectEqual(@as(usize, 1), seen.found);
++    try t.expectEqual(@as(usize, 0), seen.sealed);
++}
++
++test "rows sealed: a key file that is set but missing or malformed refuses the store; a good one seals it" {
++    defer _ = platform.env.unsetenv(rows.seal.setting);
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const dir = try root(a, "keyfile");
++    defer rmTree(dir);
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const hex = std.fmt.bytesToHex(key_a, .lower);
++    for ([_]struct { data: ?[]const u8, ok: bool }{
++        .{ .data = null, .ok = false }, // a file that is not there
++        .{ .data = "too short", .ok = false },
++        .{ .data = hex[0..63] ++ "g", .ok = false },
++        .{ .data = hex ++ "\n", .ok = true },
++    }, 0..) |c, i| {
++        const name = try std.fmt.allocPrint(a, "key{d}", .{i});
++        if (c.data) |data| try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = data });
++        const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, name }, 0);
++        try t.expectEqual(@as(c_int, 0), platform.env.setenv(rows.seal.setting, path, 1));
++        var f: Fake = .{ .gpa = gpa };
++        const opened = rows.Rows.open(gpa, f.snapshots(), options(dir, null, true));
++        if (!c.ok) {
++            try t.expectError(error.RowsKeyFile, opened);
++            continue;
++        }
++        const r = try opened;
++        defer r.deinit();
++        try t.expectEqualSlices(u8, &key_a, &r.key.?);
++    }
++}
+diff --git a/zig/src/core/rows_startup_fault_test.zig b/zig/src/core/rows_startup_fault_test.zig
+index 220dcce6e..be10d146d 100644
+--- a/zig/src/core/rows_startup_fault_test.zig
++++ b/zig/src/core/rows_startup_fault_test.zig
+@@ -44,7 +44,7 @@ fn wrappedPosition() !void {
+         const counts: [3]u32 = .{ 1, 0, 0 };
+         const name: rows.chain.Name = @splat(0xab);
+         const stem = std.fmt.bytesToHex(rows.chain.stem(name), .lower);
+-        var w = try rows.file.Writer.open(r.dir, &stem, ".st");
++        var w = try rows.file.Writer.open(r.dir, &stem, ".st", r.key);
+         errdefer w.abort();
+         try w.append("own");
+         const at = std.math.maxInt(u32);
+diff --git a/zig/src/core/rows_startup_timing.zig b/zig/src/core/rows_startup_timing.zig
+index c41baa292..d30dc4670 100644
+--- a/zig/src/core/rows_startup_timing.zig
++++ b/zig/src/core/rows_startup_timing.zig
+@@ -81,7 +81,7 @@ fn footprint() ?[2]u64 {
+ /// One file of the rows store, as its writer lays it out; a stub payload, since startup reads only the tail.
+ fn writeFile(dir: []const u8, name: rows.chain.Name, kind: rows.file.Kind, at: u32, pieces: []const []const u8) !void {
+     const stem = rows.chain.hex(name);
+-    var w = try rows.file.Writer.open(dir, &stem, if (kind == .state) ".st" else ".blk");
++    var w = try rows.file.Writer.open(dir, &stem, if (kind == .state) ".st" else ".blk", null);
+     errdefer w.abort();
+     if (kind == .state) try w.append(&@as([8]u8, @splat(0)));
+     _ = try w.finish(.{ .kind = @backingInt(kind), .payload = 0, .payload_hash = 0, .name = name, .at = at, .block = rows.block_tokens }, pieces, false);
+@@ -273,7 +273,7 @@ fn walk(a: Allocator, dir: [:0]const u8, what: Walk) !i128 {
+         const p = try std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir, name }, 0);
+         if (what == .blocks and std.mem.endsWith(u8, name, ".blk")) _ = try dirs.fileBytes(p);
+         if (what == .states and std.mem.endsWith(u8, name, ".st")) {
+-            var o = try rows.file.open(p, .state, null);
++            var o = try rows.file.open(p, .state, null, null);
+             defer o.close();
+             a.free(try rows.file.meta(&o, a));
+         }
+diff --git a/zig/src/core/rows_store.zig b/zig/src/core/rows_store.zig
+index 3c7a221f7..6ad8aa5a9 100644
+--- a/zig/src/core/rows_store.zig
++++ b/zig/src/core/rows_store.zig
+@@ -8,6 +8,7 @@ pub const chain = @import("rows_chain.zig");
+ pub const file = @import("rows_file.zig");
+ pub const write = @import("rows_write.zig");
+ pub const read = @import("rows_read.zig");
++pub const seal = @import("rows_seal.zig");
+ const dirs = @import("lanes").learned_dirs;
+ const Admission = @import("lanes").learned_disk.Admission;
+ const Allocator = std.mem.Allocator;
+@@ -71,6 +72,7 @@ pub const Options = struct {
+     longest: u32 = 0, // the longest state the host keeps: the permit takes one whole, within the RAM store's budget
+     slots: ?usize = null, // --checkpoint-slots: the RAM store's states at most, beside this one (null: the family's)
+     min_tokens: u32 = 0, // states shorter than this stay in RAM only (TENSORFOLD_ROWS_MIN_TOKENS when 0)
++    key: ?seal.Key = null, // files sealed under this key (TENSORFOLD_ROWS_KEY_FILE's when null; neither: plain)
+ };
+ 
+ /// TENSORFOLD_ROWS_MIN_TOKENS: the shortest state worth disk writes; unset or malformed is 0 (every state).
+@@ -131,6 +133,7 @@ pub const Rows = struct {
+     min_tokens: u32 = 0, // shorter kept states are never queued: their prefill costs less than their disk writes
+     failures: write.Failures = .{},
+     fetch: ?*@import("rows_prefetch.zig").Prefetch = null, // states read ahead for queued requests (a lane host's)
++    key: ?seal.Key = null, // every file is sealed under it, and the directory is keyed by its fingerprint
+ 
+     /// The store under `o.root` for `o.identity` (made 0700 when missing); its files are read, unreferenced blocks go.
+     pub fn open(gpa: Allocator, family: pc.Snapshots, o: Options) !*Rows {
+@@ -153,15 +156,18 @@ pub const Rows = struct {
+     /// A store holding only its names, nothing read: from here `deinit` alone owns `r` and its strings.
+     fn init(gpa: Allocator, family: pc.Snapshots, o: Options) !*Rows {
+         const img = family.vtable.rows orelse return error.RowsUnsupported;
++        const key = o.key orelse try seal.fromEnv();
+         const r = try gpa.create(Rows);
+         errdefer gpa.destroy(r);
+         var h = std.hash.Wyhash.init(0x726f7773);
+         h.update(std.mem.asBytes(&o.identity));
++        // sealed states live apart from plain ones and from another key's: neither store finds the other's
++        if (key) |k| h.update(&seal.fingerprint(&k));
+         const id = h.final();
+         const root = try gpa.dupe(u8, o.root);
+         errdefer gpa.free(root);
+         const dir = try std.fmt.allocPrintSentinel(gpa, "{s}/{x:0>16}", .{ o.root, id }, 0);
+-        r.* = .{ .gpa = gpa, .family = family, .img = img, .root = root, .dir = dir, .keying = .{ .identity = id, .block = block_tokens, .lookahead = o.lookahead, .planned = o.planned }, .grid = o.grid, .cap = o.cap, .daily = o.daily, .admission = .{ .floor = o.floor }, .spill = o.spill };
++        r.* = .{ .gpa = gpa, .family = family, .img = img, .root = root, .dir = dir, .keying = .{ .identity = id, .block = block_tokens, .lookahead = o.lookahead, .planned = o.planned }, .grid = o.grid, .cap = o.cap, .daily = o.daily, .admission = .{ .floor = o.floor }, .spill = o.spill, .key = key };
+         return r;
+     }
+ 
+@@ -177,6 +183,7 @@ pub const Rows = struct {
+         if (r.stage.len > 0) r.gpa.free(r.stage);
+         r.gpa.free(r.dir);
+         r.gpa.free(r.root);
++        if (r.key) |*k| std.crypto.secureZero(u8, k);
+         r.gpa.destroy(r);
+     }
+ 
+@@ -449,7 +456,9 @@ pub const Rows = struct {
+                 r.readState(p) catch |err| {
+                     if (err == error.OutOfMemory) return err;
+                     _ = platform.c.unlink(p);
+-                    dropped.add(err);
++                    if (err == error.RowsAuth) {
++                        pc.note("imprint: disk state {s} failed authentication (altered, or sealed under another key); it is forgotten", .{name});
++                    } else dropped.add(err);
+                 };
+             }
+         }
+@@ -457,7 +466,7 @@ pub const Rows = struct {
+ 
+     /// A state file's metadata checked against its name, kept for lookups (its payload is checked when read).
+     fn readState(r: *Rows, p: [:0]const u8) !void {
+-        var o = try file.open(p, .state, null);
++        var o = try file.open(p, .state, null, r.key);
+         defer o.close();
+         const m = try file.meta(&o, r.gpa);
+         defer r.gpa.free(m);
+diff --git a/zig/src/core/rows_write.zig b/zig/src/core/rows_write.zig
+index f10b40277..3c3e2be68 100644
+--- a/zig/src/core/rows_write.zig
++++ b/zig/src/core/rows_write.zig
+@@ -305,7 +305,7 @@ fn skip(r: *Rows, name: chain.Name, at: u32, err: anyerror) void {
+ }
+ 
+ fn stageJob(r: *Rows, prepared: *const Job, may_wait: bool) !void {
+-    if (r.worker == null) r.worker = try io.Worker.open(r.dir, r.staging_bytes, r.file_io);
++    if (r.worker == null) r.worker = try io.Worker.open(r.dir, r.staging_bytes, r.file_io, r.key);
+     const w = r.worker.?;
+     if (w.names(prepared.name)) return;
+     const e = prepared.entry;
+diff --git a/zig/src/core/rows_write_sync.zig b/zig/src/core/rows_write_sync.zig
+index 6f9e70b31..c8d26d74b 100644
+--- a/zig/src/core/rows_write_sync.zig
++++ b/zig/src/core/rows_write_sync.zig
+@@ -203,7 +203,7 @@ fn unit(r: *Rows, j: *Job) !void {
+         const n = image.total(ranges.items);
+         const stage = try r.staged(n);
+         try gather(r.family.ptr, j.entry.saved, ranges.items, stage[0..@intCast(n)]);
+-        var wr = try file.Writer.open(r.dir, &chain.hex(w.name), ".blk");
++        var wr = try file.Writer.open(r.dir, &chain.hex(w.name), ".blk", r.key);
+         errdefer wr.abort();
+         wr.io = r.file_io;
+         try wr.append(stage[0..@intCast(n)]);
+@@ -215,7 +215,7 @@ fn unit(r: *Rows, j: *Job) !void {
+         return;
+     }
+     if (j.writer == null) {
+-        j.writer = try file.Writer.open(r.dir, &chain.hex(j.name), ".st");
++        j.writer = try file.Writer.open(r.dir, &chain.hex(j.name), ".st", r.key);
+         j.writer.?.io = r.file_io;
+     }
+     if (j.own_i < j.own.len) {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 086777d21..d6e540951 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -109,6 +109,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TENSORFOLD_UNIFIED_HOST_COUNTS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (an integrated GPU on Linux: 1 counts /proc/meminfo, 0 the CUDA pool)" },
+     .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TENSORFOLD_ROWS_RETURNING", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TENSORFOLD_ROWS_KEY_FILE", .scope = .cuda, .kind = .path, .forms = "a path without control characters to a file holding a 256-bit key: 32 raw bytes or 64 hex digits" },
+     .{ .name = "TF_ROCE_GID_INDEX", .scope = .cuda, .kind = .u32, .forms = "a whole GID index from 0 to 2147483647" },
+     .{ .name = "TF_QWEN35_CHUNK_SOLO", .scope = .cuda, .kind = .size, .forms = "a solo prompt pass's rows, 4096 (off) or 8192" },
+     .{ .name = "TF_ROCE_HCA", .scope = .cuda, .kind = .names, .max = 2, .forms = "one or two RDMA device names, comma-separated (the RoCE all-gather stripes over at most two)" },
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index c08101886..3c8b09418 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -106,6 +106,7 @@ pub const valid = [_]Case{
+     .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .raw = "0", .n = 0 },
+     .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .raw = "1", .n = 1 },
+     .{ .name = "TENSORFOLD_ROWS_RETURNING", .raw = "1", .n = 1 },
++    .{ .name = "TENSORFOLD_ROWS_KEY_FILE", .raw = "/etc/tensorfold/rows.key", .n = 0 },
+     .{ .name = "TF_PROMPT_INTERMEDIATE", .raw = "0", .n = 0 },
+     .{ .name = "TF_PROMPT_INTERMEDIATE", .raw = "1", .n = 1 },
+     .{ .name = "TF_Q35_DFLASH_ABSORB_BATCH", .raw = "0", .n = 0 },

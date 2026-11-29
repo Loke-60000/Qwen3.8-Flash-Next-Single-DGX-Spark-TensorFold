@@ -258,7 +258,7 @@ cd Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold
 ./start.sh
 ```
 
-The first run builds the image (TensorFold v1.2.7 plus `patches/0001` to `0017`) and downloads the checkpoint
+The first run builds the image (TensorFold v1.3.7 plus `patches/0002` to `0020`) and downloads the checkpoint
 (about 96 GiB). Later starts only load the weights, and `start.sh` prints `Qwen3.8-Flash-Next is now LIVE! on
 port 8888` once a smoke test passes.
 
@@ -287,12 +287,12 @@ MiaAI-Lab's settings (window, sampling, vision, video, PDF, KV format) are in [R
 
 ## Patches
 
-`scripts/prepare.sh` applies these on top of TensorFold v1.2.7 (`93a2e93e`). If you'd rather read them as commits,
+`scripts/prepare.sh` applies these on top of TensorFold v1.3.7 (`b3366549`). If you'd rather read them as commits,
 they're on [Lokinfer](https://github.com/Loke-60000/lokinfer/tree/main-gl), the engine fork, branch `main-gl`.
 
 | Patch | What it does | By |
 | --- | --- | --- |
-| `0001`, `0002` | NVIDIA's quantized vision tower; an image budget of 16,384 tokens | MiaAI-Lab |
+| `0002` | an image budget of 16,384 tokens (NVIDIA's quantized vision tower, MiaAI-Lab's `0001`, is part of TensorFold v1.3.7) | MiaAI-Lab |
 | `0003` | `--kv-cache fp8` for Flash Next | MiaAI-Lab |
 | `0004` | an MXFP8 prompt tile, for 7 to 9% faster prefill | MiaAI-Lab |
 | `0005` | video input on the CUDA engine | chai-md, rebased by MiaAI-Lab |
@@ -304,11 +304,13 @@ they're on [Lokinfer](https://github.com/Loke-60000/lokinfer/tree/main-gl), the 
 | `0015` | decisions run in steps beside decoding requests, through an identity | Loke-60000 |
 | `0016` | `TENSORFOLD_DECISION_IDS`, decision model ids | Loke-60000 |
 | `0017` | a decision's questions read their shared input once | Loke-60000 |
-| `0018` | `TF_KV_SHARE` for Flash Next, kept prompt states on the shared page pool | Loke-60000 |
+| `0018` | `TF_KV_SHARE` for Flash Next, kept prompt states on the shared page pool, and `TENSORFOLD_ROWS_RETURNING` | Loke-60000 |
+| `0019` | documents the settings the patches add, so TensorFold's environment-names check passes | Loke-60000 |
+| `0020` | `TENSORFOLD_ROWS_KEY_FILE`, the disk tier's files encrypted with AES-256-GCM | Loke-60000 |
 
 The patches are tested with `tools/exact.py`, `tools/toolcheck.py`, `tools/disk_check.py` and the engine's host tests.
 Drafted replies, concurrent replies and replies resumed from disk all match a plain one-at-a-time reply, and applying
-the patches to `93a2e93e` gives back exactly the tree that was tested.
+the patches to `b3366549` gives back exactly the tree that was tested.
 
 ## License
 
@@ -322,8 +324,8 @@ patches to it are under TensorFold's licenses.
 
 - **Recipe:** [MiaAI-Lab](https://github.com/MiaAI-Lab) (Mia's AI Lab), whose
   [Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold)
-  this branch builds on, with patches `0001` to `0005`. Everything credited in [CREDITS.md](CREDITS.md) applies here.
-- **Engine:** [TensorFold](https://github.com/ashhart/TensorFold) v1.2.7 by Ash Hart ([ashhart](https://github.com/ashhart))
+  this branch builds on, with patches `0002` to `0005`. Everything credited in [CREDITS.md](CREDITS.md) applies here.
+- **Engine:** [TensorFold](https://github.com/ashhart/TensorFold) v1.3.7 by Ash Hart ([ashhart](https://github.com/ashhart))
   and the TensorFold contributors, for the Flash Next CUDA engine, the prompt cache and its disk tier, the
   `/v1/decisions` and `/v1/systemone` routes and MTP drafting. The Zig CUDA serving path is by Jürgen Schmied
   ([jschmied](https://github.com/jschmied)).
@@ -336,7 +338,7 @@ patches to it are under TensorFold's licenses.
   ([Loke-60000/Qwen3.8-Flash-Next-FP4-Local-house-qsa-directions](https://huggingface.co/Loke-60000/Qwen3.8-Flash-Next-FP4-Local-house-qsa-directions)).
 - **Model:** [Qwen3.8 Flash Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) by the Qwen team (Alibaba).
 - **Checkpoint:** NVIDIA's [FP4 QAD export](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) (Model Optimizer).
-- **Lab patches `0006` to `0018`, benchmarks and this README:** Loke-60000.
+- **Lab patches `0006` to `0020`, benchmarks and this README:** Loke-60000.
 - **Card photos:** public domain, from NASA (Apollo 8, Apollo 17, the International Space Station, the Solar Dynamics
   Observatory, Armstrong Flight Research Center, and Cassini with JPL-Caltech and the Space Science Institute) and NOAA,
   through Wikimedia Commons.

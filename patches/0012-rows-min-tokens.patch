@@ -1,5 +1,5 @@
 diff --git a/zig/src/core/rows_spill_test.zig b/zig/src/core/rows_spill_test.zig
-index bc4630d..a4416f8 100644
+index bc4630db1..a4416f8e8 100644
 --- a/zig/src/core/rows_spill_test.zig
 +++ b/zig/src/core/rows_spill_test.zig
 @@ -271,3 +271,26 @@ test "without --spill-gib nothing changes: an unwritten evicted state is dropped
@@ -30,10 +30,10 @@ index bc4630d..a4416f8 100644
 +    }
 +}
 diff --git a/zig/src/core/rows_store.zig b/zig/src/core/rows_store.zig
-index c495517..ed703db 100644
+index 3c8fd8b65..3c7a221f7 100644
 --- a/zig/src/core/rows_store.zig
 +++ b/zig/src/core/rows_store.zig
-@@ -68,8 +68,18 @@ pub const Options = struct {
+@@ -70,8 +70,18 @@ pub const Options = struct {
      staging_bytes: u64 = 1 << 30,
      longest: u32 = 0, // the longest state the host keeps: the permit takes one whole, within the RAM store's budget
      slots: ?usize = null, // --checkpoint-slots: the RAM store's states at most, beside this one (null: the family's)
@@ -52,7 +52,7 @@ index c495517..ed703db 100644
  /// The store under `o`, the RAM store's disk: `o.slots` bounds what it keeps in RAM.
  pub fn attach(gpa: Allocator, store: *pc.Store, o: Options) !*Rows {
      const r = try Rows.open(gpa, store.family, o);
-@@ -116,6 +126,7 @@ pub const Rows = struct {
+@@ -118,6 +128,7 @@ pub const Rows = struct {
      flush_clock: ?u64 = null, // a close protects states touched after this clock from older queued saves
      next_job: u64 = 0,
      waiting: ?*pc.Entry = null, // the newest save refused room; while it is next, step waits for a reap
@@ -60,7 +60,7 @@ index c495517..ed703db 100644
      failures: write.Failures = .{},
      fetch: ?*@import("rows_prefetch.zig").Prefetch = null, // states read ahead for queued requests (a lane host's)
  
-@@ -131,6 +142,7 @@ pub const Rows = struct {
+@@ -133,6 +144,7 @@ pub const Rows = struct {
          r.stamp();
          r.sync_writes = o.sync_writes or (if (platform.c.getenv("TENSORFOLD_ROWS_SYNC")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
          r.staging_bytes = o.staging_bytes;
@@ -69,14 +69,14 @@ index c495517..ed703db 100644
          r.verify = if (platform.c.getenv("TF_IMPRINT_VERIFY")) |v| v[0] == '1' else false;
          return r;
 diff --git a/zig/src/core/rows_write.zig b/zig/src/core/rows_write.zig
-index 4b21f84..feab193 100644
+index 072decff8..f10b40277 100644
 --- a/zig/src/core/rows_write.zig
 +++ b/zig/src/core/rows_write.zig
-@@ -28,6 +28,7 @@ pub const Failures = struct {
- 
- pub fn queued(r: *Rows, e: *pc.Entry, starts: []const u32) void {
-     if (r.stopped or e.image_frame != 0 or e.images.len != 0 or !@import("cache_images.zig").diskSafe(e.tokens)) return;
+@@ -40,6 +40,7 @@ pub fn queued(r: *Rows, e: *pc.Entry, starts: []const u32) void {
+         e.image_noted = true;
+         return;
+     }
 +    if (e.at < r.min_tokens) return;
      sync.queued(r, e, starts);
+     if (r.img.transient) |mutable| if (mutable(r.family.ptr, e.saved)) preserve(r, e, true);
  }
- 

@@ -1,8 +1,8 @@
 diff --git a/docs/recipes/flash-next-cuda.md b/docs/recipes/flash-next-cuda.md
-index 7014269..df6dc53 100644
+index fd03bbbdc..356060ea8 100644
 --- a/docs/recipes/flash-next-cuda.md
 +++ b/docs/recipes/flash-next-cuda.md
-@@ -110,6 +110,10 @@ tensorfold-native serve /path/to/checkpoint --temperature 0
+@@ -131,6 +131,10 @@ its path.
  - `TF_FLASHNEXT_DRAFTS` (1 to 15, default 6) and `TF_FLASHNEXT_CONFIDENCE` (default -0.4) set the head's chain. A
    negative value keeps drafting while the drafts' probabilities multiply to at least its size (0.4 by default), a
    positive value keeps a later draft only at or above it, and 0 keeps every draft.
@@ -14,7 +14,7 @@ index 7014269..df6dc53 100644
    through at most 192 MiB of pinned memory: every layer on one GPU, and the MTP head's layer on rank 0 at `--tp 2`.
    1 keeps the one-expert loop. Other values are refused.
 diff --git a/zig/build/flashnext_proposal_host.zig b/zig/build/flashnext_proposal_host.zig
-index 257e007..277a91c 100644
+index 257e007d3..277a91c55 100644
 --- a/zig/build/flashnext_proposal_host.zig
 +++ b/zig/build/flashnext_proposal_host.zig
 @@ -14,6 +14,9 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, la
@@ -27,38 +27,51 @@ index 257e007..277a91c 100644
      const pack = b.createModule(.{ .root_source_file = b.path("zig/flashnext_proposal_pack_host.zig"), .target = b.graph.host, .link_libc = true });
      b.step("test-flashnext-proposal-pack-host", "Original Flash Next padded support, pack bytes and fingerprints").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = pack, .filters = &.{"Flash Next proposal:"} })).step);
  }
+diff --git a/zig/src/families/flashnext/cuda_fp8_experts_load_test.zig b/zig/src/families/flashnext/cuda_fp8_experts_load_test.zig
+index de735546a..af32a3f26 100644
+--- a/zig/src/families/flashnext/cuda_fp8_experts_load_test.zig
++++ b/zig/src/families/flashnext/cuda_fp8_experts_load_test.zig
+@@ -311,7 +311,7 @@ test "Flash Next expert loader: FP8 MTP experts: headShared reads the head's row
+         const shared = try lanes_bytes.headShared(ta, io, path);
+         try std.testing.expectEqual(c.want, shared);
+         // the estimate the reader feeds: the whole shared expert at the form and width the folder holds
+-        try std.testing.expectEqual(mtp.headBytes(false, .{ .width = 0 }) + c.cost, mtp.headBytes(false, shared));
++        try std.testing.expectEqual(mtp.headBytes(false, .{ .width = 0 }, mtp.builtin_draft_rows) + c.cost, mtp.headBytes(false, shared, mtp.builtin_draft_rows));
+     }
+ }
+ 
 diff --git a/zig/src/families/flashnext/cuda_lanes_bytes.zig b/zig/src/families/flashnext/cuda_lanes_bytes.zig
-index ba1a163..034d8d1 100644
+index 6b18cee59..cab216832 100644
 --- a/zig/src/families/flashnext/cuda_lanes_bytes.zig
 +++ b/zig/src/families/flashnext/cuda_lanes_bytes.zig
-@@ -7,7 +7,7 @@ const config = @import("cuda_config.zig");
- /// Device bytes of the checkpoint: the n-gram tables stay mapped, the MTP head counts; 0 if unread.
+@@ -9,7 +9,7 @@ const config = @import("cuda_config.zig");
  pub fn deviceWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) u64 {
+     if (@import("cuda_tfq3.zig").isTfq3(gpa, io, dir)) return @import("cuda_tfq3.zig").deviceWeightBytes(gpa, io, dir, true) catch 0;
      const main = weights.deviceBytes(gpa, io, dir) catch return 0;
--    return main + mtp.headBytes(headFp8(gpa, io, dir) catch return 0);
-+    return main + mtp.headBytes(headFp8(gpa, io, dir) catch return 0, mtp.draftRows(gpa, io));
+-    return main + mtp.headBytes(headFp8(gpa, io, dir) catch return 0, headShared(gpa, io, dir) catch mtp.Shared{ .width = weights.moe_w });
++    return main + mtp.headBytes(headFp8(gpa, io, dir) catch return 0, headShared(gpa, io, dir) catch mtp.Shared{ .width = weights.moe_w }, mtp.draftRows(gpa, io));
  }
  
  pub fn placementWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize, rank: usize, drafts: bool) !u64 {
-@@ -16,11 +16,11 @@ pub fn placementWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8,
+@@ -22,11 +22,11 @@ pub fn placementWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8,
      if (mode == .modelopt) {
          const main = try @import("cuda_rank_memory.zig").estimate(gpa, io, dir, world, rank);
          // Dense draft projections and vocabulary rows exceed the affine head's estimate.
--        return main + if (drafts and rank == 0) mtp.headBytes(try headFp8(gpa, io, dir)) + (1 << 30) else @as(u64, 0);
-+        return main + if (drafts and rank == 0) mtp.headBytes(try headFp8(gpa, io, dir), mtp.draftRows(gpa, io)) + (1 << 30) else @as(u64, 0);
+-        return main + if (drafts and rank == 0) mtp.headBytes(try headFp8(gpa, io, dir), try headShared(gpa, io, dir)) + (1 << 30) else @as(u64, 0);
++        return main + if (drafts and rank == 0) mtp.headBytes(try headFp8(gpa, io, dir), try headShared(gpa, io, dir), mtp.draftRows(gpa, io)) + (1 << 30) else @as(u64, 0);
      }
      if (world != 1) return error.UnsupportedQuantization;
      const main = try weights.deviceBytes(gpa, io, dir);
--    return main + if (drafts) mtp.headBytes(try headFp8(gpa, io, dir)) else @as(u64, 0);
-+    return main + if (drafts) mtp.headBytes(try headFp8(gpa, io, dir), mtp.draftRows(gpa, io)) else @as(u64, 0);
+-    return main + if (drafts) mtp.headBytes(try headFp8(gpa, io, dir), try headShared(gpa, io, dir)) else @as(u64, 0);
++    return main + if (drafts) mtp.headBytes(try headFp8(gpa, io, dir), try headShared(gpa, io, dir), mtp.draftRows(gpa, io)) else @as(u64, 0);
  }
  
  /// Whether the MTP head's routed experts are block FP8: its first expert's gate weight is F8_E4M3 (absent: false).
 diff --git a/zig/src/families/flashnext/cuda_mtp.zig b/zig/src/families/flashnext/cuda_mtp.zig
-index 1799039..19f47a3 100644
+index b7a69d428..90a06c5f7 100644
 --- a/zig/src/families/flashnext/cuda_mtp.zig
 +++ b/zig/src/families/flashnext/cuda_mtp.zig
-@@ -105,6 +105,26 @@ pub fn draftIds(gpa: std.mem.Allocator) ![]u32 {
+@@ -162,6 +162,26 @@ pub fn draftIds(gpa: std.mem.Allocator) ![]u32 {
      return proposal.legacy.ids(gpa, @import("proposal_table.zig").text, .{ .vocab = vocab, .skip_past_vocab = true, .delimiters = " \t\r\n," });
  }
  
@@ -85,10 +98,10 @@ index 1799039..19f47a3 100644
  // ---- sampling ------------------------------------------------------------------------------------------------------
  
  pub fn promote(bits: u16) f32 {
-@@ -246,8 +266,10 @@ pub const Head = struct {
-         }
-         store.dropStaging(); // the head's experts are on the device
-         errdefer h.layer.free(gpa);
+@@ -320,8 +340,10 @@ pub const Head = struct {
+             std.log.err("flashnext: mtp.layers.0.mlp.shared_expert.gate_proj has {d} rows; neither the main layers' width nor the routed width", .{moe.shared_width});
+             return error.UnexpectedTensor;
+         };
 -        const ids = try draftIds(gpa);
 +        const setting: ?[]const u8 = if (std.c.getenv("TF_FLASHNEXT_DRAFT_VOCAB")) |v| std.mem.span(v) else null;
 +        const ids = try draftIdsFrom(gpa, io, setting);
@@ -96,15 +109,12 @@ index 1799039..19f47a3 100644
 +        std.log.info("flashnext: the draft head proposes {d} of {d} token ids ({s})", .{ ids.len, vocab, if (setting) |v| (if (v.len > 0) v else "built-in") else "built-in" });
          const head_load = @import("cuda_mtp_load.zig");
          const role = try head_load.mode();
-         const dtype = (try store.tensor("language_model.lm_head.weight")).dtype;
-@@ -319,14 +341,28 @@ pub const Head = struct {
-     }
- };
- 
--/// Device bytes the head's weights take beyond the main model's; `fp8`: block-FP8 routed experts (headFp8).
--pub fn headBytes(fp8: bool) usize {
-+/// The built-in draft vocabulary's size, as headBytes has always counted it.
-+pub const builtin_draft_rows: usize = 79_591;
+         const head_t = try store.tensor("language_model.lm_head.weight");
+@@ -431,6 +453,17 @@ pub const split_bytes = mtp_bytes.split_bytes;
+ pub const Format = mtp_bytes.Format;
+ pub const Shared = mtp_bytes.Shared;
+ pub const headBytes = mtp_bytes.headBytes;
++pub const builtin_draft_rows = mtp_bytes.builtin_draft_rows;
 +
 +/// How many ids TF_FLASHNEXT_DRAFT_VOCAB gives the draft head (the built-in count when it cannot be read: the load
 +/// that follows refuses that setting by name).
@@ -115,34 +125,10 @@ index 1799039..19f47a3 100644
 +    defer gpa.free(ids);
 +    return ids.len;
 +}
-+
-+/// Device bytes the head's weights take beyond the main model's; `fp8`: block-FP8 routed experts (headFp8); `draft_rows`:
-+/// the draft vocabulary's ids (draftRows).
-+pub fn headBytes(fp8: bool, draft_rows: usize) usize {
-     const weights = 3 * wt.moe_w * dims;
-     const nvfp4 = weights / 2 * 5 / 4;
-     const routed = if (fp8) weights + 3 * (wt.moe_w / 128) * (dims / 128) * 4 else nvfp4;
-     const experts = wt.experts_n * routed + nvfp4;
-     const attn = (wt.proj_n + dims) * dims / 2 * 5 / 4;
--    const draft = 79_591 * dims / 2 * 5 / 4;
-+    const draft = draft_rows * dims / 2 * 5 / 4;
-     return experts + attn + draft + 2 * dims * dims / 2 * 5 / 4;
- }
  
-@@ -340,9 +376,10 @@ pub const check = @import("cuda_mtp_check.zig").check;
- 
- test "the head's bytes: NVFP4 experts as before, FP8 routed experts a byte a weight and their f32 block scales" {
-     const before = (wt.experts_n + 1) * 3 * wt.moe_w * dims / 2 * 5 / 4 + (wt.proj_n + dims) * dims / 2 * 5 / 4 + 79_591 * dims / 2 * 5 / 4 + 2 * dims * dims / 2 * 5 / 4;
--    try std.testing.expectEqual(before, headBytes(false));
-+    try std.testing.expectEqual(before, headBytes(false, builtin_draft_rows));
-+    try std.testing.expectEqual((248_320 - builtin_draft_rows) * dims / 2 * 5 / 4, headBytes(false, 248_320) - headBytes(false, builtin_draft_rows));
-     // an expert's three projections: 640 x 2560 bytes and 5 x 20 scales each, against 5/8 of a byte a weight
--    try std.testing.expectEqual(wt.experts_n * (3 * (640 * 2560 + 5 * 20 * 4) - 3 * 640 * 2560 * 5 / 8), headBytes(true) - headBytes(false));
-+    try std.testing.expectEqual(wt.experts_n * (3 * (640 * 2560 + 5 * 20 * 4) - 3 * 640 * 2560 * 5 / 8), headBytes(true, builtin_draft_rows) - headBytes(false, builtin_draft_rows));
- }
- 
- test "the draft vocabulary is 79,591 sorted ids under the vocabulary" {
-@@ -352,6 +389,29 @@ test "the draft vocabulary is 79,591 sorted ids under the vocabulary" {
+ pub const Pick = @import("cuda_mtp_draft.zig").Pick;
+ pub const Chain = @import("cuda_mtp_draft.zig").Chain;
+@@ -447,6 +480,29 @@ test "the draft vocabulary is 79,591 sorted ids under the vocabulary" {
      for (ids[1..], ids[0 .. ids.len - 1]) |b, a| try std.testing.expect(b > a);
  }
  
@@ -172,3 +158,83 @@ index 1799039..19f47a3 100644
  test "a keyed draw over the top-k columns is the draw over every column" {
      const gpa = std.testing.allocator;
      var row: [300]u16 = undefined;
+diff --git a/zig/src/families/flashnext/cuda_mtp_bytes.zig b/zig/src/families/flashnext/cuda_mtp_bytes.zig
+index 377521afa..a0d5097cd 100644
+--- a/zig/src/families/flashnext/cuda_mtp_bytes.zig
++++ b/zig/src/families/flashnext/cuda_mtp_bytes.zig
+@@ -29,52 +29,59 @@ fn sharedBytes(n: usize, k: usize, form: Format) usize {
+     };
+ }
+ 
+-/// Device bytes the head's weights take beyond the main model's: `fp8` routed experts, `shared` the shared expert.
+-pub fn headBytes(fp8: bool, shared: Shared) usize {
++/// The built-in draft vocabulary's size, as headBytes has always counted it.
++pub const builtin_draft_rows: usize = 79_591;
++
++/// Device bytes the head's weights take beyond the main model's: `fp8` routed experts, `shared` the shared expert,
++/// `draft_rows` the draft vocabulary's ids (cuda_mtp.zig draftRows).
++pub fn headBytes(fp8: bool, shared: Shared, draft_rows: usize) usize {
+     const weights = 3 * wt.moe_w * dims;
+     const nvfp4 = weights / 2 * 5 / 4;
+     const routed = if (fp8) weights + 3 * (wt.moe_w / 128) * (dims / 128) * 4 else nvfp4;
+     const gate_up = sharedBytes(shared.width, dims, shared.gate) + sharedBytes(shared.width, dims, shared.up);
+     const experts = wt.experts_n * routed + gate_up + sharedBytes(dims, shared.width, shared.down);
+     const attn = (wt.proj_n + dims) * dims / 2 * 5 / 4;
+-    const draft = 79_591 * dims / 2 * 5 / 4;
+-    return experts + attn + draft + 2 * dims * dims / 2 * 5 / 4 + @import("cuda_draw_batch.zig").bytes + @import("cuda_draft_draw.zig").scoreBytes(79_591) + split_bytes;
++    const draft = draft_rows * dims / 2 * 5 / 4;
++    return experts + attn + draft + 2 * dims * dims / 2 * 5 / 4 + @import("cuda_draw_batch.zig").bytes + @import("cuda_draft_draw.zig").scoreBytes(draft_rows) + split_bytes;
+ }
+ 
+ test "the head's bytes: NVFP4 experts as before, FP8 routed experts a byte a weight and their f32 block scales" {
+     const before = (wt.experts_n + 1) * 3 * wt.moe_w * dims / 2 * 5 / 4 + (wt.proj_n + dims) * dims / 2 * 5 / 4 + 79_591 * dims / 2 * 5 / 4 + 2 * dims * dims / 2 * 5 / 4;
+     try std.testing.expectEqual(@as(usize, 24_832), split_bytes);
+-    try std.testing.expectEqual(before + @import("cuda_draw_batch.zig").bytes + @import("cuda_draft_draw.zig").scoreBytes(79_591) + split_bytes, headBytes(false, .{ .width = wt.moe_w }));
++    try std.testing.expectEqual(before + @import("cuda_draw_batch.zig").bytes + @import("cuda_draft_draw.zig").scoreBytes(79_591) + split_bytes, headBytes(false, .{ .width = wt.moe_w }, builtin_draft_rows));
++    // TF_FLASHNEXT_DRAFT_VOCAB=all: every id's draft row and score columns
++    const draw = @import("cuda_draft_draw.zig");
++    try std.testing.expectEqual((248_320 - builtin_draft_rows) * dims / 2 * 5 / 4 + draw.scoreBytes(248_320) - draw.scoreBytes(builtin_draft_rows), headBytes(false, .{ .width = wt.moe_w }, 248_320) - headBytes(false, .{ .width = wt.moe_w }, builtin_draft_rows));
+     // an expert's three projections: 640 x 2560 bytes and 5 x 20 scales each, against 5/8 of a byte a weight
+-    try std.testing.expectEqual(wt.experts_n * (3 * (640 * 2560 + 5 * 20 * 4) - 3 * 640 * 2560 * 5 / 8), headBytes(true, .{ .width = wt.moe_w }) - headBytes(false, .{ .width = wt.moe_w }));
++    try std.testing.expectEqual(wt.experts_n * (3 * (640 * 2560 + 5 * 20 * 4) - 3 * 640 * 2560 * 5 / 8), headBytes(true, .{ .width = wt.moe_w }, builtin_draft_rows) - headBytes(false, .{ .width = wt.moe_w }, builtin_draft_rows));
+ }
+ 
+ test "a 1280-wide shared expert adds its three projections: the 3,072,000 bytes the 640 width undercounted" {
+     // gate, up and down at 5/8 of a byte a weight over the 640 rows a 1280-wide expert adds
+     const added = 3 * (1280 - wt.moe_w) * dims / 2 * 5 / 4;
+     try std.testing.expectEqual(@as(usize, 3_072_000), added);
+-    try std.testing.expectEqual(added, headBytes(false, .{ .width = 1280 }) - headBytes(false, .{ .width = wt.moe_w }));
+-    try std.testing.expectEqual(added, headBytes(true, .{ .width = 1280 }) - headBytes(true, .{ .width = wt.moe_w }));
++    try std.testing.expectEqual(added, headBytes(false, .{ .width = 1280 }, builtin_draft_rows) - headBytes(false, .{ .width = wt.moe_w }, builtin_draft_rows));
++    try std.testing.expectEqual(added, headBytes(true, .{ .width = 1280 }, builtin_draft_rows) - headBytes(true, .{ .width = wt.moe_w }, builtin_draft_rows));
+     // the routed experts' format moves the head by the same bytes at either shared width
+-    try std.testing.expectEqual(headBytes(true, .{ .width = wt.moe_w }) - headBytes(false, .{ .width = wt.moe_w }), headBytes(true, .{ .width = 1280 }) - headBytes(false, .{ .width = 1280 }));
++    try std.testing.expectEqual(headBytes(true, .{ .width = wt.moe_w }, builtin_draft_rows) - headBytes(false, .{ .width = wt.moe_w }, builtin_draft_rows), headBytes(true, .{ .width = 1280 }, builtin_draft_rows) - headBytes(false, .{ .width = 1280 }, builtin_draft_rows));
+ }
+ 
+ test "the shared expert's bytes follow the form it is stored in: affine, BF16 and MXFP8 at both widths" {
+     const bf16: Shared = .{ .width = 1280, .gate = .bf16, .up = .bf16, .down = .bf16 };
+     const mxfp8: Shared = .{ .width = 1280, .gate = .mxfp8, .up = .mxfp8, .down = .mxfp8 };
+     // the whole expert against no shared rows: 9,830,400 weights at 5/8, two BF16 bytes, a code and a scale a 32
+-    try std.testing.expectEqual(@as(usize, 6_144_000), headBytes(false, .{ .width = 1280 }) - headBytes(false, .{ .width = 0 }));
+-    try std.testing.expectEqual(@as(usize, 19_660_800), headBytes(false, bf16) - headBytes(false, .{ .width = 0 }));
+-    try std.testing.expectEqual(@as(usize, 10_137_600), headBytes(false, mxfp8) - headBytes(false, .{ .width = 0 }));
++    try std.testing.expectEqual(@as(usize, 6_144_000), headBytes(false, .{ .width = 1280 }, builtin_draft_rows) - headBytes(false, .{ .width = 0 }, builtin_draft_rows));
++    try std.testing.expectEqual(@as(usize, 19_660_800), headBytes(false, bf16, builtin_draft_rows) - headBytes(false, .{ .width = 0 }, builtin_draft_rows));
++    try std.testing.expectEqual(@as(usize, 10_137_600), headBytes(false, mxfp8, builtin_draft_rows) - headBytes(false, .{ .width = 0 }, builtin_draft_rows));
+     // the correction's own rows, 640 wider: 9,830,400 bytes BF16 and 5,068,800 MXFP8 against 3,072,000 affine
+-    const affine_added = headBytes(false, .{ .width = 1280 }) - headBytes(false, .{ .width = wt.moe_w });
+-    const bf16_added = headBytes(false, bf16) - headBytes(false, .{ .width = wt.moe_w, .gate = .bf16, .up = .bf16, .down = .bf16 });
+-    const mxfp8_added = headBytes(false, mxfp8) - headBytes(false, .{ .width = wt.moe_w, .gate = .mxfp8, .up = .mxfp8, .down = .mxfp8 });
++    const affine_added = headBytes(false, .{ .width = 1280 }, builtin_draft_rows) - headBytes(false, .{ .width = wt.moe_w }, builtin_draft_rows);
++    const bf16_added = headBytes(false, bf16, builtin_draft_rows) - headBytes(false, .{ .width = wt.moe_w, .gate = .bf16, .up = .bf16, .down = .bf16 }, builtin_draft_rows);
++    const mxfp8_added = headBytes(false, mxfp8, builtin_draft_rows) - headBytes(false, .{ .width = wt.moe_w, .gate = .mxfp8, .up = .mxfp8, .down = .mxfp8 }, builtin_draft_rows);
+     try std.testing.expectEqual(@as(usize, 9_830_400), bf16_added);
+     try std.testing.expectEqual(@as(usize, 5_068_800), mxfp8_added);
+     try std.testing.expectEqual(@as(usize, 6_758_400), bf16_added - affine_added);
+     try std.testing.expectEqual(@as(usize, 1_996_800), mxfp8_added - affine_added);
+     // one projection at another form is priced on its own: the same head's BF16 down projection costs the difference
+     const bf16_down: Shared = .{ .width = 1280, .gate = .mxfp8, .up = .mxfp8, .down = .bf16 };
+-    try std.testing.expectEqual(sharedBytes(dims, 1280, .bf16) - sharedBytes(dims, 1280, .mxfp8), headBytes(false, bf16_down) - headBytes(false, mxfp8));
++    try std.testing.expectEqual(sharedBytes(dims, 1280, .bf16) - sharedBytes(dims, 1280, .mxfp8), headBytes(false, bf16_down, builtin_draft_rows) - headBytes(false, mxfp8, builtin_draft_rows));
+ }

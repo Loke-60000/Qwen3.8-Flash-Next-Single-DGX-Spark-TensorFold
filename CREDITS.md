@@ -47,11 +47,12 @@ license files from the pinned checkout.
   The Flash Next CUDA engine in this recipe is ported from TensorFold's Python Flash Next CUDA engine, written by
   Ash Hart and the TensorFold contributors ([contributors](https://github.com/ashhart/TensorFold/graphs/contributors));
   their authorship is recorded in TensorFold's history.
-- **The 4 patches in `patches/` (0001 to 0004) on TensorFold v1.2.7 are written by MiaAI-Lab** (Mia's AI Lab,
+- **Patches `0002` to `0004` in `patches/` on TensorFold v1.3.7 are written by MiaAI-Lab** (Mia's AI Lab,
   [MiaAI-Lab](https://github.com/MiaAI-Lab)), under this
   repository's MIT License. They modify TensorFold's own Flash Next CUDA engine, which is by Ash Hart and the TensorFold
   contributors; that code keeps TensorFold's licenses (see `NOTICE`). Patch by patch:
   - `0001-vision-nvidia-fp4-tower`: the CUDA vision tower loads NVIDIA's MXFP8 and NVFP4 vision linears, decoded to bf16 at load. MiaAI-Lab.
+    TensorFold v1.3.7 ships the same decoder and tests (upstream `174cfff34`), so the recipe no longer carries it.
   - `0002-vision-image-tokens-16384`: image-token budget 16,384. MiaAI-Lab.
   - `0003-kv-cache-fp8`: `--kv-cache fp8` for Flash Next, so five full 262,144-token windows fit; the fp8 reader keeps the next tile in registers and
     the MTP head's cache stays bf16 while it fits (the v1.1.4 series' 0003 and 0005, rebased onto v1.2.7). MiaAI-Lab; the format is adapted from
@@ -60,7 +61,7 @@ license files from the pinned checkout.
   - `0004-prompt-mxfp8-tile`: prompt passes run the wide MXFP8 projections on a 128 x 128 tile (64 x 64 for short calls) with the block scales folded
     into the weights (the v1.1.4 series' 0006 and 0015, ported to v1.2.7's qmmf lane; the 64 x 64 form is new). MiaAI-Lab, built on TensorFold's qmmf
     kernels and fragment helpers by Ash Hart and the TensorFold contributors.
-- **Patches `0006` to `0011` are this fork's** ([Loke-60000](https://github.com/Loke-60000)), under this repository's MIT License, on top of
+- **Patches `0006` to `0020` are this fork's** ([Loke-60000](https://github.com/Loke-60000)), under this repository's MIT License, on top of
   MiaAI-Lab's series; they modify TensorFold's engine, whose code keeps TensorFold's licenses:
   - `0006-ablate`, `0007-identities`, `0008-per-layer-identities`: per-request abliteration, named identities (`TENSORFOLD_IDENTITIES`, `ABLIT=2`).
   - `0009-kv-cache-fp8-paged`: `--kv-cache fp8` on `TF_FLASHNEXT_KV_PAGES` pages and the one-launch lanes, carried from the paged fp8 cache of
@@ -68,6 +69,12 @@ license files from the pinned checkout.
   - `0010-mtp-head-bf16-cache-paged`: the MTP head's bf16 cache on a pool's pages beside fp8 layers (the paged part of the v1.2.2 series' `0021`,
     itself MiaAI-Lab's v1.1.4 `0005`).
   - `0011-kv-cache-nvfp4`: `TF_FLASHNEXT_KV4`, NVFP4 value (and key) rows beside fp8, contiguous, paged and lanes.
+  - `0012-rows-min-tokens`, `0013-prompt-cache-partial`: short states stay off the disk tier; a conversation past the cache keeps the furthest state that fits.
+  - `0014-draft-vocab`: `TF_FLASHNEXT_DRAFT_VOCAB`, the ids the MTP draft head can propose.
+  - `0015-decision-steps`, `0016-decision-ids`, `0017-decision-shared-input`: decisions in steps beside decoding streams, their own model ids, shared input read once.
+  - `0018-kv-share`: `TF_KV_SHARE`, kept prompt states on the shared page pool, with `TENSORFOLD_ROWS_RETURNING`.
+  - `0019-environment-names`: the patches' settings documented, so TensorFold's environment-names check passes.
+  - `0020-rows-key-file`: `TENSORFOLD_ROWS_KEY_FILE`, the disk tier's files encrypted with AES-256-GCM.
 - **The v1.1.4 series** (patches 0001 to 0017 on TensorFold v1.1.4, written by MiaAI-Lab, retired with the move to v1.2.7): v1.2.7 carries most of
   what 0004 and 0006 to 0017 did in TensorFold's own code, written by Ash Hart and the TensorFold contributors; TensorFold's K32 prompt expert staging
   is adapted from patch 0014 (credited in TensorFold's `THIRD_PARTY_NOTICES.md`). The series as it was: the prompt expert tile (0004), prefill kernels

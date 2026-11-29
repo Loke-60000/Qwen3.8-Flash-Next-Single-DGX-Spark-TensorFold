@@ -1,8 +1,8 @@
 diff --git a/docs/api.md b/docs/api.md
-index 2645c0920..dc9345c3c 100644
+index 39695c374..f461a741f 100644
 --- a/docs/api.md
 +++ b/docs/api.md
-@@ -172,7 +172,9 @@ route refuses it with HTTP 400. A request naming an identity id itself scores th
+@@ -220,7 +220,9 @@ route refuses it with HTTP 400. A request naming an identity id itself scores th
  Flash Next on CUDA takes a score in steps between decode rounds: while other streams decode, a round's steps feed at
  most `TENSORFOLD_DECISION_ROWS` prompt rows between the running scores (256 by default), and steps take at most
  `TENSORFOLD_DECISION_SHARE` of the engine's time (0.1 by default), so the streams keep decoding; with nothing decoding
@@ -13,21 +13,19 @@ index 2645c0920..dc9345c3c 100644
  1,806-token input, which took 4.3 s each meanwhile and 0.84 s on an idle server. A decision's own cache sits outside the streams' memory plan, so a prompt
  longer than `TENSORFOLD_DECISION_MAX_TOKENS` (16,384 by default) fails with HTTP 500.
  
-diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
-index 3d243d5e7..db46682fb 100644
---- a/zig/src/core/engine_api.zig
-+++ b/zig/src/core/engine_api.zig
-@@ -381,6 +381,8 @@ pub const Decision = struct {
+diff --git a/zig/src/core/engine_decision.zig b/zig/src/core/engine_decision.zig
+index 648d2f0fc..5918bf2ce 100644
+--- a/zig/src/core/engine_decision.zig
++++ b/zig/src/core/engine_decision.zig
+@@ -13,4 +13,6 @@ pub const Decision = struct {
      read: usize = 0, // out: the trunk's tokens with its pictures expanded, plus every branch's
      problem: []const u8 = "", // out: why the engine refused (error.Refused), in `arena`
      arena: ?std.mem.Allocator = null, // the request's, for what the engine hands back
 +    identity: u8 = 0, // the identity whose rows read it (TENSORFOLD_IDENTITIES' 1..n), 0 the stock model
 +    logsumexp: []f64 = &.{}, // out, when given: each branch's vocabulary logsumexp at its label row
  };
- 
- /// An opened engine; ``close`` stops its thread and frees its backend.
 diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
-index c20351c7f..6c2a047cd 100644
+index b5bc5fc95..55c2e0da0 100644
 --- a/zig/src/core/lane_host.zig
 +++ b/zig/src/core/lane_host.zig
 @@ -157,7 +157,8 @@ pub const LaneHost = struct {
@@ -39,9 +37,9 @@ index c20351c7f..6c2a047cd 100644
 +        return .{ .ctx = h, .vtable = if (vt.score != null and (vt.decide != null or vt.score_step != null)) &decided_vtable else if (vt.score != null) &scored_vtable else &plain_vtable };
      }
  
-     const plain_vtable: Engine.VTable = .{
+     /// Advertise the cache capabilities: warm turns follow the store, so a cache-less start claims none.
 diff --git a/zig/src/core/lane_host_score.zig b/zig/src/core/lane_host_score.zig
-index 9bd0b9ea6..df3a212a8 100644
+index 886d2f19e..17e53bcb0 100644
 --- a/zig/src/core/lane_host_score.zig
 +++ b/zig/src/core/lane_host_score.zig
 @@ -19,7 +19,8 @@ pub const Ask = struct {
@@ -54,7 +52,7 @@ index 9bd0b9ea6..df3a212a8 100644
      job: ?ScoreJob = null, // a score the backend takes in steps (score_step), from its first step to its last
      branches: []const []const u32 = &.{},
      counts: []const usize = &.{},
-@@ -66,7 +67,7 @@ pub fn decide(ctx: *anyopaque, d: *api.Decision) error{ Failed, Refused }!void {
+@@ -67,7 +68,7 @@ pub fn decide(ctx: *anyopaque, d: *api.Decision) error{ Failed, Refused }!void {
          d.problem = "this engine reads text only: a decision with pictures is not supported";
          return error.Refused;
      }
@@ -63,7 +61,7 @@ index 9bd0b9ea6..df3a212a8 100644
      try put(h, &ask);
      if (ask.refused) {
          d.problem = ask.problem;
-@@ -122,19 +123,21 @@ pub fn answerWith(h: *LaneHost, rows: ?usize) void {
+@@ -124,19 +125,21 @@ pub fn answerWith(h: *LaneHost, rows: ?usize) void {
      defer finished.deinit(h.gpa);
      if (backend.vtable.score_step) |step| {
          var budget = rows;
@@ -89,7 +87,7 @@ index 9bd0b9ea6..df3a212a8 100644
          var i: usize = 0;
          while (i < h.scores.running.items.len) {
              if (budget != null and budget.? == 0) break;
-@@ -158,7 +161,7 @@ pub fn answerWith(h: *LaneHost, rows: ?usize) void {
+@@ -160,7 +163,7 @@ pub fn answerWith(h: *LaneHost, rows: ?usize) void {
          }
      }
      for (list) |a| {
@@ -99,7 +97,7 @@ index 9bd0b9ea6..df3a212a8 100644
          // a drain's deadline stops the queue: the started score finishes, the rest fail without running
          h.lock();
 diff --git a/zig/src/core/lane_host_score_test.zig b/zig/src/core/lane_host_score_test.zig
-index 62fbb6ba6..965d5fbe0 100644
+index 92c848b95..ac6bafa9c 100644
 --- a/zig/src/core/lane_host_score_test.zig
 +++ b/zig/src/core/lane_host_score_test.zig
 @@ -234,6 +234,16 @@ const Stepper = struct {
@@ -149,10 +147,10 @@ index 62fbb6ba6..965d5fbe0 100644
 +    try std.testing.expectEqual(@as(usize, 7), d.read);
 +}
 diff --git a/zig/src/core/lanes/backend.zig b/zig/src/core/lanes/backend.zig
-index b09a713b7..27a53dfba 100644
+index 338c312ac..4008d7d8c 100644
 --- a/zig/src/core/lanes/backend.zig
 +++ b/zig/src/core/lanes/backend.zig
-@@ -84,6 +84,13 @@ pub const ScoreJob = struct {
+@@ -93,6 +93,13 @@ pub const ScoreJob = struct {
      fed: usize = 0,
      state: ?*anyopaque = null,
      logsumexp: f64 = 0,
@@ -433,10 +431,10 @@ index 7bd56aa1e..0d7128535 100644
 +    try std.testing.expectEqualStrings("blue", payload.get("answers").?.get("q1").?.get("choice").?.string);
 +}
 diff --git a/zig/src/server/systemone.zig b/zig/src/server/systemone.zig
-index 06d17afcc..1ddd620f8 100644
+index f28bed906..85867bd7c 100644
 --- a/zig/src/server/systemone.zig
 +++ b/zig/src/server/systemone.zig
-@@ -389,8 +389,9 @@ fn scoreAll(srv: *Server, cx: *Cx, trunk: api.Decision, branches: []const []cons
+@@ -392,8 +392,9 @@ fn scoreAll(srv: *Server, cx: *Cx, trunk: api.Decision, branches: []const []cons
      }
      const logits = try cx.a.alloc(f64, labels.items.len);
      @memset(logits, 0);

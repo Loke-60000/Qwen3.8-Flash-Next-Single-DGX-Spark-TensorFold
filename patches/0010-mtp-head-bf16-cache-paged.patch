@@ -1,8 +1,8 @@
 diff --git a/docs/recipes/flash-next-cuda.md b/docs/recipes/flash-next-cuda.md
-index 728c4f5..c8412e5 100644
+index eb9d1339f..fc0192fb9 100644
 --- a/docs/recipes/flash-next-cuda.md
 +++ b/docs/recipes/flash-next-cuda.md
-@@ -83,12 +83,14 @@ tensorfold-native serve /path/to/checkpoint --temperature 0
+@@ -98,12 +98,14 @@ its path.
    with a power-of-two scale a position and KV head: 1,056 bytes a position and layer instead of 2,048, so a token's
    caches take about 17.5 KiB instead of 30 KiB. The indexer's keys, the pooled blocks and the DeltaNet states stay
    bf16. Attention reads the codes widened to bf16 exactly, so it is the bf16 kernels' arithmetic on rows rounded to
@@ -24,7 +24,7 @@ index 728c4f5..c8412e5 100644
  - `TF_FLASHNEXT_READOUT_ROWS` (default 64, `0` never) is the rows from which the hyper-connection read-out takes the prompt
    tiles. Same bits either way; `128` keeps 16-stream decode rounds on the row kernels, up to 7% quicker on a GB10.
 diff --git a/zig/src/families/flashnext/cuda_kv.zig b/zig/src/families/flashnext/cuda_kv.zig
-index 02f664f..c0786a4 100644
+index 02f664f46..c0786a4db 100644
 --- a/zig/src/families/flashnext/cuda_kv.zig
 +++ b/zig/src/families/flashnext/cuda_kv.zig
 @@ -15,7 +15,8 @@
@@ -77,10 +77,10 @@ index 02f664f..c0786a4 100644
      try std.testing.expectEqual(@as(f32, 448.0), decode(0x7E));
      try std.testing.expectEqual(@as(f32, 0x1p-9), decode(1));
 diff --git a/zig/src/families/flashnext/cuda_kv_lanes.zig b/zig/src/families/flashnext/cuda_kv_lanes.zig
-index 254b47d..2e41c89 100644
+index 1c00f54c9..ff491a646 100644
 --- a/zig/src/families/flashnext/cuda_kv_lanes.zig
 +++ b/zig/src/families/flashnext/cuda_kv_lanes.zig
-@@ -47,15 +47,16 @@ fn seqRunBytes() usize {
+@@ -49,15 +49,16 @@ fn seqRunBytes() usize {
      return wt.linear_n * (al(conv_bytes) + al(state_bytes)) + al(tail_bytes);
  }
  
@@ -103,16 +103,16 @@ index 254b47d..2e41c89 100644
  }
  
  /// Where a stream's caches came from: no pool, the one stream on its own caches beside a pool, or a pool lane.
-@@ -142,7 +143,7 @@ pub const Pool = struct {
+@@ -157,7 +158,7 @@ pub const Pool = struct {
          const d = p.e.driver;
          var table = try cuda.DeviceBuffer.alloc(d, mostPages(p.capacity, p.layout.page_tokens) * 4);
          errdefer table.free();
--        const paged: pages.Paged = .{ .base = p.arena.ptr, .table = table, .ids = &.{}, .tokens = p.layout.page_tokens, .own_ids = false, .layers = wt.attn_n + @intFromBool(p.head != null), .kv = p.e.kv };
-+        const paged: pages.Paged = .{ .base = p.arena.ptr, .table = table, .ids = &.{}, .tokens = p.layout.page_tokens, .own_ids = false, .kv = p.e.kv, .head = if (p.head) |h| h.kv else null };
+-        const paged: pages.Paged = .{ .base = p.arena.buf.ptr, .table = table, .ids = &.{}, .tokens = p.layout.page_tokens, .own_ids = false, .layers = wt.attn_n + @intFromBool(p.head != null), .kv = p.e.kv };
++        const paged: pages.Paged = .{ .base = p.arena.buf.ptr, .table = table, .ids = &.{}, .tokens = p.layout.page_tokens, .own_ids = false, .kv = p.e.kv, .head = if (p.head) |h| h.kv else null };
          const conv = try gpa.alloc(cuda.DeviceBuffer, wt.linear_n);
          errdefer gpa.free(conv);
          const state = try gpa.alloc(cuda.DeviceBuffer, wt.linear_n);
-@@ -309,13 +310,19 @@ test "TF_FLASHNEXT_KV_PAGES: unset, empty or whitespace-only text reads as no pa
+@@ -415,13 +416,19 @@ test "mapped ahead: after a close the next pages are the freed and fresh ones, n
  test "a stream's pages: its rows and a drafted window, no more than a full window's" {
      const l = layout(.bf16, 40960, 256, null, 0);
      try std.testing.expectEqual(pages.pageBytes(.bf16, 256), l.pageBytes());
@@ -135,13 +135,13 @@ index 254b47d..2e41c89 100644
 +    try std.testing.expectEqual(f.run_bytes, fh.run_bytes);
      try std.testing.expect(h.run_bytes >= seqRunBytes() + mtp.Draft.runBytes(32768, 1536));
      try std.testing.expectEqual(@as(usize, 161), mostPages(40960, 256));
-     try std.testing.expect(l.pages(40960 + window_rows) <= mostPages(40960, 256));
+     try std.testing.expect(l.pages(40960 + windowRows()) <= mostPages(40960, 256));
 diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
-index e4ea234..19dd19a 100644
+index 820f6a457..9f557e330 100644
 --- a/zig/src/families/flashnext/cuda_lanes.zig
 +++ b/zig/src/families/flashnext/cuda_lanes.zig
-@@ -592,12 +592,12 @@ pub fn Namespace(comptime Tri: type) type {
-             _ = @import("cuda_score.zig").CapabilityCases(Cuda);
+@@ -581,13 +581,13 @@ pub fn Namespace(comptime Tri: type) type {
+             _ = @import("cuda_lanes_vision_test.zig").Cases(@This());
          }
  
 -        test "a bad TF_FLASHNEXT_CHUNK, _CHUNK_SOLO or TF_FLASHNEXT_LOAD_THREADS is refused at load before the loader takes a stream, a module or a buffer" {
@@ -150,13 +150,14 @@ index e4ea234..19dd19a 100644
              // every driver entry point undefined: the refusal must come before the first call
              var driver: cuda.Driver = undefined;
              const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
--            for ([_]struct { [*:0]const u8, [*:0]const u8, anyerror }{ .{ "TF_FLASHNEXT_CHUNK", "0", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK", "16385", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK", "4k", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK_SOLO", "1024", error.BadChunk }, .{ "TF_FLASHNEXT_LOAD_THREADS", "0", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "33", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "8x", error.BadLoadThreads } }) |bad| {
-+            for ([_]struct { [*:0]const u8, [*:0]const u8, anyerror }{ .{ "TF_FLASHNEXT_CHUNK", "0", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK", "16385", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK", "4k", error.BadChunk }, .{ "TF_FLASHNEXT_CHUNK_SOLO", "1024", error.BadChunk }, .{ "TF_FLASHNEXT_LOAD_THREADS", "0", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "33", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "8x", error.BadLoadThreads }, .{ "TF_FLASHNEXT_HEAD_KV", "fp16", error.BadHeadKv } }) |bad| {
+             // a chunk the table refuses is named at startup, so it never reaches the reader's own BadChunk
+-            for ([_]struct { [*:0]const u8, [*:0]const u8, anyerror }{ .{ "TF_FLASHNEXT_CHUNK", "0", error.InvalidEnvironment }, .{ "TF_FLASHNEXT_CHUNK", "16385", error.InvalidEnvironment }, .{ "TF_FLASHNEXT_CHUNK", "4k", error.InvalidEnvironment }, .{ "TF_FLASHNEXT_CHUNK_SOLO", "1024", error.BadChunk }, .{ "TF_FLASHNEXT_LOAD_THREADS", "0", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "33", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "8x", error.BadLoadThreads } }) |bad| {
++            for ([_]struct { [*:0]const u8, [*:0]const u8, anyerror }{ .{ "TF_FLASHNEXT_CHUNK", "0", error.InvalidEnvironment }, .{ "TF_FLASHNEXT_CHUNK", "16385", error.InvalidEnvironment }, .{ "TF_FLASHNEXT_CHUNK", "4k", error.InvalidEnvironment }, .{ "TF_FLASHNEXT_CHUNK_SOLO", "1024", error.BadChunk }, .{ "TF_FLASHNEXT_LOAD_THREADS", "0", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "33", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "8x", error.BadLoadThreads }, .{ "TF_FLASHNEXT_HEAD_KV", "fp16", error.BadHeadKv } }) |bad| {
                  _ = env.setenv(bad[0], bad[1], 1);
                  defer _ = env.unsetenv(bad[0]);
                  try std.testing.expectError(bad[2], open(std.testing.allocator, std.testing.io, &ctx, "no-such-checkpoint", null, .{ .context = 4096, .drafts = true }));
 diff --git a/zig/src/families/flashnext/cuda_lanes_explain.zig b/zig/src/families/flashnext/cuda_lanes_explain.zig
-index e7c71a0..a4bbe8e 100644
+index 0d287965d..9e8222b57 100644
 --- a/zig/src/families/flashnext/cuda_lanes_explain.zig
 +++ b/zig/src/families/flashnext/cuda_lanes_explain.zig
 @@ -7,7 +7,7 @@ pub fn open(err: anyerror) ?[]const u8 {
@@ -165,10 +166,10 @@ index e7c71a0..a4bbe8e 100644
          error.BadFlashNextKvPages, error.BadFlashNextPageTest, error.FlashNextPagesUnsupported, error.UnsupportedCheckpoint => explain(err),
 -        error.UnsupportedLearningFormat, error.TrainingOnCapturedGlue, error.Fp8KvUnsupported => explain(err),
 +        error.UnsupportedLearningFormat, error.TrainingOnCapturedGlue, error.Fp8KvUnsupported, error.BadHeadKv => explain(err),
+         error.VisionWithoutTower => @import("engine_api").visionWords("this Flash Next checkpoint", err),
          error.IdentitiesNeedOneRank, error.IdentitiesMalformed, error.IdentitiesDuplicate, error.IdentitiesTooMany => explain(err),
          error.AblateDirectionsShape, error.AblateDirectionsNotOrthonormal => explain(err),
-         error.AblateFileMissesDirections, error.AblateFileMissesLambdas, error.AblateFileMissesFirstLayer => explain(err),
-@@ -31,6 +31,7 @@ pub fn explain(err: anyerror) ?[]const u8 {
+@@ -32,6 +32,7 @@ pub fn explain(err: anyerror) ?[]const u8 {
          else => @import("cuda_images.zig").Vision.explain(err),
          error.PocketOfAnotherSize => "a lesson's pocket is wider than the layer's loaded one: restart the server on the folder",
          error.UnsupportedLearningFormat => "--slide requires the affine 4-bit group-32 single-rank Flash Next checkpoint",
@@ -177,18 +178,18 @@ index e7c71a0..a4bbe8e 100644
          error.TrainingOnCapturedGlue => "--slide trains on Flash Next's own glue: serve it without TENSORFOLD_CUDA_KERNELS",
          error.IdentitiesNeedOneRank => "TENSORFOLD_IDENTITIES (or TENSORFOLD_ABLATE_MODEL) applies on one rank: serve them without --tp, or unset them",
 diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
-index adeb0f8..c95b4f8 100644
+index 8369da8ab..ec1ab7ecf 100644
 --- a/zig/src/families/flashnext/cuda_lanes_load.zig
 +++ b/zig/src/families/flashnext/cuda_lanes_load.zig
-@@ -22,6 +22,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+@@ -25,6 +25,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
      // refused before the stream, the glue or a captured set loads: the largest pass, wider at --parallel 1 on one rank
      const chunk = try @import("cuda_chunk.zig").soloRows(try prompt.chunkRows(), o.one_stream and o.tp == 1);
      _ = try @import("cuda_modelopt_threads.zig").configured(); // TF_FLASHNEXT_LOAD_THREADS, refused before any load
 +    _ = try @import("cuda_mtp_draft.zig").headSetting(if (o.kv8) .fp8 else .bf16); // TF_FLASHNEXT_HEAD_KV, likewise
-     const mode = try config.mode(gpa, io, dir);
-     if (o.tp != 1 and mode != .modelopt) return error.FlashNextRanksNeedModelopt;
-     if (o.tp != 1 and captured != null) return error.FlashNextRanksOnCapturedGlue;
-@@ -115,8 +116,9 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     const checked = try config.read(gpa, io, dir);
+     const mode = checked.mode;
+     if (captured != null and !@import("cuda_widths.zig").capturedServes(checked.widths)) {
+@@ -139,8 +140,9 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
      } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads);
      if (o.vision) |v| stream_bytes += visionStreamBytes(v, o.context);
      if (page_tokens > 0) {
@@ -201,10 +202,10 @@ index adeb0f8..c95b4f8 100644
          own.kv.layout = @import("cuda_kv_lanes.zig").layout(kv, o.context, page_tokens, own.kv.head, stream_bytes - own_seq_bytes - head_bytes);
      }
 diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
-index 10535de..2838731 100644
+index 87170a652..d380db8ea 100644
 --- a/zig/src/families/flashnext/cuda_launch.zig
 +++ b/zig/src/families/flashnext/cuda_launch.zig
-@@ -28,6 +28,8 @@ pub const ple = @import("cuda_ple.zig");
+@@ -35,6 +35,8 @@ pub const ple = @import("cuda_ple.zig");
  pub const ple_check = @import("cuda_ple_check.zig");
  pub const mix = @import("cuda_mix.zig");
  pub const prompt = @import("cuda_prompt.zig");
@@ -214,10 +215,10 @@ index 10535de..2838731 100644
  pub const kv_format = @import("cuda_kv.zig");
  pub const snap = @import("cuda_snap.zig");
 diff --git a/zig/src/families/flashnext/cuda_mtp.zig b/zig/src/families/flashnext/cuda_mtp.zig
-index b63faf3..1799039 100644
+index c299732aa..b7a69d428 100644
 --- a/zig/src/families/flashnext/cuda_mtp.zig
 +++ b/zig/src/families/flashnext/cuda_mtp.zig
-@@ -334,6 +334,7 @@ pub const Pick = @import("cuda_mtp_draft.zig").Pick;
+@@ -436,6 +436,7 @@ pub const Pick = @import("cuda_mtp_draft.zig").Pick;
  pub const Chain = @import("cuda_mtp_draft.zig").Chain;
  pub const Draft = @import("cuda_mtp_draft.zig").Draft;
  pub const headFormat = @import("cuda_mtp_draft.zig").headFormat;
@@ -226,10 +227,10 @@ index b63faf3..1799039 100644
  pub const check = @import("cuda_mtp_check.zig").check;
  
 diff --git a/zig/src/families/flashnext/cuda_mtp_draft.zig b/zig/src/families/flashnext/cuda_mtp_draft.zig
-index 3c79fe4..1f2c421 100644
+index dfb9c1c5f..4fdfa4aa0 100644
 --- a/zig/src/families/flashnext/cuda_mtp_draft.zig
 +++ b/zig/src/families/flashnext/cuda_mtp_draft.zig
-@@ -42,11 +42,15 @@ pub fn headFormat(main: kv_format.Kv, cap: usize, window: usize, draft_n: usize,
+@@ -53,11 +53,15 @@ pub fn headFormat(main: kv_format.Kv, cap: usize, window: usize, draft_n: usize,
      return if (used <= charged) want else main;
  }
  
@@ -249,20 +250,20 @@ index 3c79fe4..1f2c421 100644
  }
  
  /// One draft and its temperature-1 probability under the head.
-@@ -335,8 +339,9 @@ pub const Draft = struct {
-             }
+@@ -356,8 +360,9 @@ pub const Draft = struct {
          };
          const head = wt.attn_n;
+         const l: Layout = .of(pool_heads);
 -        // the head's rows in the pages' format (the engine's --kv-cache)
--        var d: Draft = .{ .gen = @import("cuda_window_graph.zig").nextGen(), .gpa = gpa, .cap = cap, .kv = paged.kv, .rows_cap = @max(rows, max_rows), .kc = Carve.page(driver, paged.at(head, .key)), .vc = Carve.page(driver, paged.at(head, .value)), .ikc = Carve.page(driver, paged.at(head, .index)), .pooled = Carve.page(driver, paged.at(head, .pooled)), .pg = paged.pg(), .pooled_lane = true, .streams = undefined, .out = undefined, .logits = undefined, .dlogits = undefined, .best = undefined, .saved = undefined, .host = undefined, .layout = .of(pool_heads) };
+-        var d: Draft = .{ .gen = @import("cuda_window_graph.zig").nextGen(), .gpa = gpa, .cap = cap, .kv = paged.kv, .rows_cap = @max(rows, l.rows), .kc = Carve.page(driver, paged.at(head, .key)), .vc = Carve.page(driver, paged.at(head, .value)), .ikc = Carve.page(driver, paged.at(head, .index)), .pooled = Carve.page(driver, paged.at(head, .pooled)), .pg = paged.pg(), .pooled_lane = true, .streams = undefined, .out = undefined, .logits = undefined, .dlogits = undefined, .best = undefined, .saved = undefined, .host = undefined, .layout = l };
 +        // the head's rows in their own format after the model's layers (Paged.head)
 +        const kv = paged.head orelse return error.FlashNextRunTooShort; // pages without the head's layer
-+        var d: Draft = .{ .gen = @import("cuda_window_graph.zig").nextGen(), .gpa = gpa, .cap = cap, .kv = kv, .rows_cap = @max(rows, max_rows), .kc = Carve.page(driver, paged.at(head, .key)), .vc = Carve.page(driver, paged.at(head, .value)), .ikc = Carve.page(driver, paged.at(head, .index)), .pooled = Carve.page(driver, paged.at(head, .pooled)), .pg = paged.pg(), .pooled_lane = true, .streams = undefined, .out = undefined, .logits = undefined, .dlogits = undefined, .best = undefined, .saved = undefined, .host = undefined, .layout = .of(pool_heads) };
++        var d: Draft = .{ .gen = @import("cuda_window_graph.zig").nextGen(), .gpa = gpa, .cap = cap, .kv = kv, .rows_cap = @max(rows, l.rows), .kc = Carve.page(driver, paged.at(head, .key)), .vc = Carve.page(driver, paged.at(head, .value)), .ikc = Carve.page(driver, paged.at(head, .index)), .pooled = Carve.page(driver, paged.at(head, .pooled)), .pg = paged.pg(), .pooled_lane = true, .streams = undefined, .out = undefined, .logits = undefined, .dlogits = undefined, .best = undefined, .saved = undefined, .host = undefined, .layout = l };
          d.streams = Carve.take(driver, &at, d.rows_cap * wide * 2);
          d.out = Carve.take(driver, &at, wide * 2);
-         d.logits = Carve.take(driver, &at, max_rows * vocab * 2);
+         d.logits = Carve.take(driver, &at, l.rows * vocab * 2);
 diff --git a/zig/src/families/flashnext/cuda_pages.zig b/zig/src/families/flashnext/cuda_pages.zig
-index 48e1512..17f2ec4 100644
+index 9eb887499..5718a56d0 100644
 --- a/zig/src/families/flashnext/cuda_pages.zig
 +++ b/zig/src/families/flashnext/cuda_pages.zig
 @@ -33,18 +33,22 @@ pub fn layerBytes(kv: Kv, tokens: usize) usize {
@@ -294,7 +295,7 @@ index 48e1512..17f2ec4 100644
          .key => 0,
          .value => tokens * kv.keyRow(),
          .index => tokens * kv.kvRow(),
-@@ -93,25 +97,30 @@ pub const Paged = struct {
+@@ -92,25 +96,30 @@ pub const Paged = struct {
      own_ids: bool = true,
      /// The page test's own arena.
      arena: ?cuda.DeviceBuffer = null,
@@ -331,8 +332,8 @@ index 48e1512..17f2ec4 100644
      }
  
      /// Borrowed views of each attention layer's `part` in page 0 (what kc, vc, ikc and pooled hold when paged).
-@@ -178,6 +187,25 @@ test "fp8 pages: 544-byte key rows then 512-byte value rows a position, the inde
-     try std.testing.expectEqual(@as(usize, 0), pageBytes(.fp8, t) % 16);
+@@ -199,6 +208,25 @@ test "blank TF_FLASHNEXT_KV_PAGE_TEST: unset, empty or whitespace-only text read
+     try t.expectEqual(@as(usize, 8), try pageTest());
  }
  
 +test "a pool's page with the MTP head's cache in bf16 after twelve fp8 layers: its share and rows in bf16" {
@@ -358,7 +359,7 @@ index 48e1512..17f2ec4 100644
      _ = @import("cuda_page_test_safety.zig");
  }
 diff --git a/zig/src/families/flashnext/cuda_paging_snap_test.zig b/zig/src/families/flashnext/cuda_paging_snap_test.zig
-index a271afb..7b53e11 100644
+index a271afb0b..7b53e111e 100644
 --- a/zig/src/families/flashnext/cuda_paging_snap_test.zig
 +++ b/zig/src/families/flashnext/cuda_paging_snap_test.zig
 @@ -157,11 +157,11 @@ test "paged snapshots: drop requires context proof when its stream wait fails" {
@@ -413,10 +414,10 @@ index a271afb..7b53e11 100644
      seq.fed = 0;
      try snap.restore(stream, &seq, &head, kept);
 diff --git a/zig/src/families/flashnext/cuda_snap.zig b/zig/src/families/flashnext/cuda_snap.zig
-index 1b2c20c..62cfa56 100644
+index c79cc217d..942a485c9 100644
 --- a/zig/src/families/flashnext/cuda_snap.zig
 +++ b/zig/src/families/flashnext/cuda_snap.zig
-@@ -138,8 +138,8 @@ fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize,
+@@ -141,8 +141,8 @@ fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize,
                  // the same bytes in the same order as a contiguous cache's, a run a page
                  const part: pages.Part = @fromBackingInt(@intCast(if (head) pi - 7 else pi - 2));
                  const at_layer = if (head) wt.attn_n else layer;
@@ -428,7 +429,7 @@ index 1b2c20c..62cfa56 100644
                  const per = pages.rows(part, pg.tokens);
                  const n = p.n / row;
 diff --git a/zig/tests/cuda/flashnext_kv8_tests.zig b/zig/tests/cuda/flashnext_kv8_tests.zig
-index b435127..bc6bbb2 100644
+index b43512753..bc6bbb2a4 100644
 --- a/zig/tests/cuda/flashnext_kv8_tests.zig
 +++ b/zig/tests/cuda/flashnext_kv8_tests.zig
 @@ -316,6 +316,95 @@ fn lanes(r: *Rig, g: *const flash.Glue, c: Cache) !void {
@@ -535,16 +536,16 @@ index b435127..bc6bbb2 100644
 +    try headPages(&r, &g, pages, c);
 +    check.pass("flashnext-kv8: the quantizing write equals the format's model byte for byte; the widening reads equal the bf16 kernels on the dequantized rows, dense and sparse, chunked and fused; paged and one-launch lanes equal the contiguous fp8 launches; the MTP head's bf16 share of an fp8 pool page equals contiguous bf16", .{});
  }
-diff --git a/zig/tests/cuda/main.zig b/zig/tests/cuda/main.zig
-index 95f4762..0cecf50 100644
---- a/zig/tests/cuda/main.zig
-+++ b/zig/tests/cuda/main.zig
-@@ -157,7 +157,7 @@ const usage =
+diff --git a/zig/tests/cuda/main_usage.zig b/zig/tests/cuda/main_usage.zig
+index 979db2db4..089f3b340 100644
+--- a/zig/tests/cuda/main_usage.zig
++++ b/zig/tests/cuda/main_usage.zig
+@@ -37,7 +37,7 @@ pub const usage =
      \\  flashnext-gdn-heads [BASELINE]  DeltaNet full/half bytes, optionally against a frozen flashnext_batch.fatbin
      \\  flashnext-tp-heads MODEL  each rank's cut in-projections and attention heads equal the whole layer's bytes
      \\  flashnext-pages           the attention glue's caches through a page table: paged == contiguous, float64, controls
--    \\  flashnext-kv8             Flash Next's --kv-cache fp8 write against its format model, its reads against the bf16 kernels, paged and lanes (synthetic)
-+    \\  flashnext-kv8             Flash Next's --kv-cache fp8 write against its format model, its reads against the bf16 kernels, paged and lanes, the MTP head's bf16 page share (synthetic)
+-    \\  flashnext-kv8             Flash Next's --kv-cache fp8 write against its format model and its reads against the bf16 kernels, paged and lanes (synthetic)
++    \\  flashnext-kv8             Flash Next's --kv-cache fp8 write against its format model and its reads against the bf16 kernels, paged and lanes, the MTP head's bf16 page share (synthetic)
      \\  info                      driver, device and library versions
      \\  smoke                     copies, fills, launches, argument packing, module globals
      \\  shared-context            Context.shared and Stream.borrowed as a library inside a host's process sees them

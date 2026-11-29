@@ -1,0 +1,154 @@
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 967b8d0f9..613bb69cf 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -199,12 +199,19 @@ reports the setting's own value, does not count as logging.
+ | `PLE_LAYERS` | tool, test | logs |
+ | `SPARK_LOAD_LIMIT_GB` | release, tool, test | other |
+ | `STEP5_LOAD_LIMIT_GB` | release, tool, test | other |
++| `TENSORFOLD_ABLATE` | release, tool, test | loads |
++| `TENSORFOLD_ABLATE_MODEL` | release, tool, test | other |
++| `TENSORFOLD_ABLATE_SCALE` | release, tool, test | other |
+ | `TENSORFOLD_AOTRITON` | release, tool, test | loads |
+ | `TENSORFOLD_API_KEY` | release, tool, test | other |
+ | `TENSORFOLD_BENCHMARK_TOKEN` | release, tool, test | other |
+ | `TENSORFOLD_CHECKPOINT_SHA256` | release, tool, test | other |
+ | `TENSORFOLD_CUDA_KERNELS` | release, tool, test | loads |
+ | `TENSORFOLD_CUDA_MEMORY_LIMIT_GB` | release, tool, test | other |
++| `TENSORFOLD_DECISION_IDS` | release, tool, test | other |
++| `TENSORFOLD_DECISION_MAX_TOKENS` | release, tool, test | other |
++| `TENSORFOLD_DECISION_ROWS` | release, tool, test | other |
++| `TENSORFOLD_DECISION_SHARE` | release, tool, test | other |
+ | `TENSORFOLD_DEVICE_CHECK` | release, tool | other |
+ | `TENSORFOLD_DORY_GRAPHS` | release, tool, test | other |
+ | `TENSORFOLD_DORY_KV_PAGES` | release, tool, test | other |
+@@ -212,6 +219,7 @@ reports the setting's own value, does not count as logging.
+ | `TENSORFOLD_GEMMA4_KV_PAGES` | release, tool, test | other |
+ | `TENSORFOLD_HIP` | tool, test | loads |
+ | `TENSORFOLD_HIP_MEMORY_LIMIT_GB` | tool, test | other |
++| `TENSORFOLD_IDENTITIES` | release, tool, test | loads |
+ | `TENSORFOLD_KOLIBRI_GRAPHS` | release, tool, test | other |
+ | `TENSORFOLD_KOLIBRI_KV_PAGES` | release, tool, test | other |
+ | `TENSORFOLD_LAUNCH_URL` | release, tool, test | other |
+@@ -238,6 +246,7 @@ reports the setting's own value, does not count as logging.
+ | `TENSORFOLD_PRESSURE_CACHE_PERCENT` | release, tool, test | other |
+ | `TENSORFOLD_PRIORITY_AGE_MS` | release, tool, test | other |
+ | `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS` | release, tool, test | other |
++| `TENSORFOLD_PROMPT_CACHE_PARTIAL` | release, tool, test | other |
+ | `TENSORFOLD_PULL_CONNECT_SECONDS` | release, tool, test | other |
+ | `TENSORFOLD_PULL_STALL_SECONDS` | release, tool, test | other |
+ | `TENSORFOLD_REQUEST_JOURNAL` | release, tool, test | writes-content |
+@@ -246,6 +255,8 @@ reports the setting's own value, does not count as logging.
+ | `TENSORFOLD_RESTORE_PREFETCH` | release, tool, test | other |
+ | `TENSORFOLD_RESTORE_PREFETCH_GIB` | release, tool, test | other |
+ | `TENSORFOLD_RESTORE_PREFETCH_MS` | release, tool, test | other |
++| `TENSORFOLD_ROWS_MIN_TOKENS` | release, tool, test | other |
++| `TENSORFOLD_ROWS_RETURNING` | release, tool, test | other |
+ | `TENSORFOLD_ROWS_SYNC` | release, tool, test | other |
+ | `TENSORFOLD_SEED_SALT` | release, tool, test | other |
+ | `TENSORFOLD_SPARK25_KV_PAGES` | release, tool, test | other |
+@@ -519,7 +530,9 @@ reports the setting's own value, does not count as logging.
+ | `TF_FLASHNEXT_DRAFTS` | release, tool, test | other |
+ | `TF_FLASHNEXT_DRAFTS_GREEDY` | release, tool, test | other |
+ | `TF_FLASHNEXT_DRAFT_HEAD` | release, tool, test | other |
++| `TF_FLASHNEXT_DRAFT_VOCAB` | release, tool, test | loads |
+ | `TF_FLASHNEXT_DUMP` | release, tool, test | loads |
++| `TF_FLASHNEXT_ENGINE_PAGED` | release, tool, test | other |
+ | `TF_FLASHNEXT_FACT_ROWS` | release, tool, test | other |
+ | `TF_FLASHNEXT_FIRST_EARLY` | release, tool, test | other |
+ | `TF_FLASHNEXT_FUSED_SPLIT` | release, tool, test | other |
+@@ -532,8 +545,10 @@ reports the setting's own value, does not count as logging.
+ | `TF_FLASHNEXT_GREEDY_WIDE` | release, tool, test | other |
+ | `TF_FLASHNEXT_GROUPED_ROWS` | release, tool, test | other |
+ | `TF_FLASHNEXT_HC_FUSE` | release, tool, test | other |
++| `TF_FLASHNEXT_HEAD_KV` | release, tool, test | other |
+ | `TF_FLASHNEXT_KEEP_INPASS` | release, tool, test | other |
+ | `TF_FLASHNEXT_KEEP_LATE` | release, tool, test | other |
++| `TF_FLASHNEXT_KV4` | release, tool, test | other |
+ | `TF_FLASHNEXT_KV_PAGES` | release, tool, test | other |
+ | `TF_FLASHNEXT_KV_PAGES_ALL` | release, tool, test | other |
+ | `TF_FLASHNEXT_KV_PAGE_TEST` | release, tool, test | other |
+@@ -547,6 +562,7 @@ reports the setting's own value, does not count as logging.
+ | `TF_FLASHNEXT_PROMPT` | release, tool, test | other |
+ | `TF_FLASHNEXT_PROMPT_BF16` | release, tool, test | other |
+ | `TF_FLASHNEXT_PROMPT_EXPERT_TILE` | release, tool, test | other |
++| `TF_FLASHNEXT_PROMPT_MX128` | release, tool, test | other |
+ | `TF_FLASHNEXT_READOUT_FUSED` | release, tool, test | other |
+ | `TF_FLASHNEXT_READOUT_ROWS` | release, tool, test | other |
+ | `TF_FLASHNEXT_REPEAT` | release, tool, test | other |
+diff --git a/zig/src/core/lane_host_score.zig b/zig/src/core/lane_host_score.zig
+index 17e53bcb0..385e873c4 100644
+--- a/zig/src/core/lane_host_score.zig
++++ b/zig/src/core/lane_host_score.zig
+@@ -102,7 +102,7 @@ pub fn answer(h: *LaneHost) void {
+     if (h.core.activeCount() == 0) return answerWith(h, null); // nothing decoding: every score to its end
+     const t0 = std.Io.Clock.awake.now(h.io).toNanoseconds();
+     if (t0 < h.scores.next_ns) return answerWith(h, 0); // the decoders' time: new scores queue, none steps
+-    answerWith(h, envSize("TENSORFOLD_DECISION_ROWS", rows_beside_default));
++    answerWith(h, envSize(std.c.getenv("TENSORFOLD_DECISION_ROWS"), rows_beside_default));
+     const t1 = std.Io.Clock.awake.now(h.io).toNanoseconds();
+     h.scores.next_ns = t1 + owed(t1 - t0, envShare());
+ }
+@@ -128,7 +128,7 @@ pub fn answerWith(h: *LaneHost, rows: ?usize) void {
+         for (list) |a| {
+             var longest: usize = 0;
+             for (a.branches) |b| longest = @max(longest, b.len);
+-            if (a.prompt.len + longest > envSize("TENSORFOLD_DECISION_MAX_TOKENS", max_tokens_default)) {
++            if (a.prompt.len + longest > envSize(std.c.getenv("TENSORFOLD_DECISION_MAX_TOKENS"), max_tokens_default)) {
+                 std.log.warn("lane host: a decision of {d} prompt tokens passes TENSORFOLD_DECISION_MAX_TOKENS", .{a.prompt.len});
+                 a.failed = true;
+                 finished.append(h.gpa, a) catch {};
+@@ -217,9 +217,9 @@ fn envShare() f64 {
+     return if (x > 0 and x <= 1) x else share_default;
+ }
+ 
+-/// A positive whole-number setting, else `default` (unset, empty or malformed).
+-fn envSize(name: [:0]const u8, default: usize) usize {
+-    const v = std.c.getenv(name) orelse return default;
++/// A positive whole-number setting's value, else `default` (unset, empty or malformed).
++fn envSize(value: ?[*:0]const u8, default: usize) usize {
++    const v = value orelse return default;
+     const n = std.fmt.parseInt(usize, std.mem.trim(u8, std.mem.span(v), " "), 10) catch return default;
+     return if (n == 0) default else n;
+ }
+diff --git a/zig/src/core/lanes/identities.zig b/zig/src/core/lanes/identities.zig
+index 82e75f80e..e5491a2ab 100644
+--- a/zig/src/core/lanes/identities.zig
++++ b/zig/src/core/lanes/identities.zig
+@@ -39,9 +39,9 @@ pub fn list(spec: ?[]const u8, legacy_path: ?[]const u8, legacy_id: ?[]const u8,
+ 
+ /// The process's list (TENSORFOLD_IDENTITIES, else the legacy TENSORFOLD_ABLATE and TENSORFOLD_ABLATE_MODEL pair).
+ pub fn fromEnv(out: *[max]Identity) Error![]Identity {
+-    return list(env("TENSORFOLD_IDENTITIES"), env("TENSORFOLD_ABLATE"), env("TENSORFOLD_ABLATE_MODEL"), out);
++    return list(span(std.c.getenv("TENSORFOLD_IDENTITIES")), span(std.c.getenv("TENSORFOLD_ABLATE")), span(std.c.getenv("TENSORFOLD_ABLATE_MODEL")), out);
+ }
+ 
+-fn env(name: [:0]const u8) ?[]const u8 {
+-    return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
++fn span(value: ?[*:0]const u8) ?[]const u8 {
++    return if (value) |v| std.mem.span(v) else null;
+ }
+diff --git a/zig/src/families/flashnext/cuda_ablate.zig b/zig/src/families/flashnext/cuda_ablate.zig
+index b116692b6..07878718b 100644
+--- a/zig/src/families/flashnext/cuda_ablate.zig
++++ b/zig/src/families/flashnext/cuda_ablate.zig
+@@ -40,7 +40,7 @@ pub const Ablation = struct {
+         var names: [identities.max]identities.Identity = undefined;
+         const listed = try identities.fromEnv(&names);
+         if (listed.len == 0) return null;
+-        const scale: f32 = if (env("TENSORFOLD_ABLATE_SCALE")) |v| std.fmt.parseFloat(f32, v) catch return error.BadAblateScale else 1;
++        const scale: f32 = if (std.c.getenv("TENSORFOLD_ABLATE_SCALE")) |v| std.fmt.parseFloat(f32, std.mem.span(v)) catch return error.BadAblateScale else 1;
+         if (!std.math.isFinite(scale)) return error.BadAblateScale;
+         const host = try gpa.alloc(f32, listed.len * stride);
+         defer gpa.free(host);
+@@ -253,10 +253,6 @@ fn fill(pass: anytype, at: usize, rows: usize, id: u8) !void {
+     try d.check(d.api.cuMemsetD32Async(pass.s.who + at * 4, id, rows, pass.stream.handle), "cuMemsetD32Async");
+ }
+ 
+-fn env(name: [:0]const u8) ?[]const u8 {
+-    return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
+-}
+-
+ test "identities are refused at --tp 2 before anything loads, the legacy pair too; a malformed list is refused" {
+     const sys = @import("sys").env;
+     try check(2);

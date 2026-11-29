@@ -1,8 +1,8 @@
 diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
-index ea1d91504..3d243d5e7 100644
+index 4f94e720e..d97f0d4bc 100644
 --- a/zig/src/core/engine_api.zig
 +++ b/zig/src/core/engine_api.zig
-@@ -451,6 +451,8 @@ pub const Engine = struct {
+@@ -396,6 +396,8 @@ pub const Engine = struct {
          keepalive: ?*const fn (ctx: *anyopaque) ?keepalive.Target = null,
          /// One logit per label at the row after `prompt`, and the vocabulary logsumexp when `mass` (else 0).
          score: ?*const fn (ctx: *anyopaque, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) error{Failed}!f64 = null,
@@ -11,7 +11,7 @@ index ea1d91504..3d243d5e7 100644
          /// Each branch's label logits at its last row after the decision's shared trunk.
          decide: ?*const fn (ctx: *anyopaque, d: *Decision) error{ Failed, Refused }!void = null,
          /// Queue `request` for the family's learner; it stays valid until `done`. Null: this engine does not learn.
-@@ -533,6 +535,13 @@ pub const Engine = struct {
+@@ -482,6 +484,13 @@ pub const Engine = struct {
          return f(e.ctx, prompt, labels, logits, mass);
      }
  
@@ -26,10 +26,10 @@ index ea1d91504..3d243d5e7 100644
          const f = e.vtable.decide orelse return error.Unsupported;
          return f(e.ctx, d);
 diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
-index d883f1d8a..c20351c7f 100644
+index 06c3c0a8c..b5bc5fc95 100644
 --- a/zig/src/core/lane_host.zig
 +++ b/zig/src/core/lane_host.zig
-@@ -177,6 +177,7 @@ pub const LaneHost = struct {
+@@ -184,6 +184,7 @@ pub const LaneHost = struct {
      const scored_vtable: Engine.VTable = blk: {
          var v = plain_vtable;
          v.score = scoring.score;
@@ -38,7 +38,7 @@ index d883f1d8a..c20351c7f 100644
      };
  
 diff --git a/zig/src/core/lane_host_score.zig b/zig/src/core/lane_host_score.zig
-index 3e3555149..9bd0b9ea6 100644
+index 2cf194308..886d2f19e 100644
 --- a/zig/src/core/lane_host_score.zig
 +++ b/zig/src/core/lane_host_score.zig
 @@ -2,6 +2,14 @@
@@ -65,10 +65,10 @@ index 3e3555149..9bd0b9ea6 100644
      branches: []const []const u32 = &.{},
      counts: []const usize = &.{},
      logsumexp: f64 = 0,
-@@ -24,12 +34,27 @@ pub const Ask = struct {
- /// Questions waiting for the engine thread (under the host's lock).
+@@ -25,12 +35,27 @@ pub const Ask = struct {
  pub const Queue = struct {
      asks: std.ArrayList(*Ask) = .empty,
+     answered: std.Io.Condition = .init, // askers alone wait here, untimed: the lane thread's timed waits use `wake`
 +    /// Scores past their first step and before their last (engine thread only), oldest first.
 +    running: std.ArrayList(*Ask) = .empty,
 +    /// While streams decode, no score steps before this awake-clock time: what the last steps owe them (engine thread).
@@ -94,7 +94,7 @@ index 3e3555149..9bd0b9ea6 100644
      try put(h, &ask);
      return ask.logsumexp;
  }
-@@ -63,10 +88,26 @@ fn put(h: *LaneHost, ask: *Ask) error{Failed}!void {
+@@ -65,10 +90,26 @@ fn put(h: *LaneHost, ask: *Ask) error{Failed}!void {
      if (ask.failed) return error.Failed;
  }
  
@@ -123,7 +123,7 @@ index 3e3555149..9bd0b9ea6 100644
          h.unlock();
          return;
      }
-@@ -77,7 +118,48 @@ pub fn answer(h: *LaneHost) void {
+@@ -79,7 +120,48 @@ pub fn answer(h: *LaneHost) void {
      h.unlock();
      defer h.gpa.free(list);
      const backend = h.core.backend;
@@ -171,8 +171,8 @@ index 3e3555149..9bd0b9ea6 100644
 +        defer finished.append(h.gpa, a) catch {};
          // a drain's deadline stops the queue: the started score finishes, the rest fail without running
          h.lock();
-         const closing = h.closing;
-@@ -92,6 +174,10 @@ pub fn answer(h: *LaneHost) void {
+         const closing = h.closing.load(.acquire);
+@@ -94,6 +176,10 @@ pub fn answer(h: *LaneHost) void {
                      a.failed = true;
                      continue;
                  };
@@ -183,13 +183,13 @@ index 3e3555149..9bd0b9ea6 100644
                  if (run(backend.ptr, a.prompt, a.labels, a.logits, a.mass)) |lse| a.logsumexp = lse else |err| {
                      std.log.warn("lane host: a decision score failed ({s})", .{@errorName(err)});
                      a.failed = true;
-@@ -114,20 +200,43 @@ pub fn answer(h: *LaneHost) void {
+@@ -116,20 +202,43 @@ pub fn answer(h: *LaneHost) void {
          }
      }
      h.lock();
 -    for (list) |a| a.done = true;
 +    for (finished.items) |a| a.done = true;
-     h.wake.broadcast(h.io);
+     h.scores.answered.broadcast(h.io);
      h.unlock();
  }
  
@@ -214,7 +214,7 @@ index 3e3555149..9bd0b9ea6 100644
 +        if (job.state != null) if (backend.vtable.score_drop) |drop| drop(backend.ptr, job);
 +    };
      h.lock();
-     h.closing = true;
+     h.closing.store(true, .release);
      for (h.scores.asks.items) |a| {
          a.failed = true;
          a.done = true;
@@ -225,11 +225,11 @@ index 3e3555149..9bd0b9ea6 100644
 +    }
      h.scores.asks.clearAndFree(h.gpa);
 +    h.scores.running.clearAndFree(h.gpa);
+     h.scores.answered.broadcast(h.io);
      h.wake.broadcast(h.io);
      h.unlock();
- }
 diff --git a/zig/src/core/lane_host_score_test.zig b/zig/src/core/lane_host_score_test.zig
-index 693af5e0c..62fbb6ba6 100644
+index 39f06932d..92c848b95 100644
 --- a/zig/src/core/lane_host_score_test.zig
 +++ b/zig/src/core/lane_host_score_test.zig
 @@ -221,3 +221,148 @@ test "a decision queued behind a closing host fails without running" {
@@ -382,10 +382,10 @@ index 693af5e0c..62fbb6ba6 100644
 +    try std.testing.expectEqual(@as(i96, 0), scoring.owed(0, 0.1));
 +}
 diff --git a/zig/src/core/lanes/backend.zig b/zig/src/core/lanes/backend.zig
-index 48e2c8ffa..b09a713b7 100644
+index 38b57f855..338c312ac 100644
 --- a/zig/src/core/lanes/backend.zig
 +++ b/zig/src/core/lanes/backend.zig
-@@ -70,6 +70,21 @@ pub const DraftRequest = struct {
+@@ -79,6 +79,21 @@ pub const DraftRequest = struct {
  };
  
  pub const Committed = struct { ptr: *anyopaque, call: *const fn (*anyopaque) void };
@@ -407,7 +407,7 @@ index 48e2c8ffa..b09a713b7 100644
  pub const RoundObserver = struct { ptr: *anyopaque, done: *const fn (*anyopaque, []const []const u32) void };
  
  pub const Backend = struct {
-@@ -133,6 +148,10 @@ pub const Backend = struct {
+@@ -146,6 +161,10 @@ pub const Backend = struct {
          first_row: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!Row = null,
          /// One logit per label at the row after `prompt` and, when `mass`, the vocabulary's logsumexp (decisions).
          score: ?*const fn (ptr: *anyopaque, prompt: []const u32, labels: []const u32, logits: []f64, mass: bool) anyerror!f64 = null,
@@ -419,10 +419,10 @@ index 48e2c8ffa..b09a713b7 100644
          decide: ?*const fn (ptr: *anyopaque, trunk: []const u32, branches: []const []const u32, counts: []const usize, labels: []const u32, logits: []f64, problem: *[]const u8) anyerror!void = null,
          /// `first` with the first token drawn among `mask`'s allowed tokens (structured output).
 diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
-index 0bf4124ec..9d02c6136 100644
+index a609bd7a9..784bc75bd 100644
 --- a/zig/src/families/flashnext/cuda_lanes.zig
 +++ b/zig/src/families/flashnext/cuda_lanes.zig
-@@ -228,6 +228,8 @@ pub fn Namespace(comptime Tri: type) type {
+@@ -227,6 +227,8 @@ pub fn Namespace(comptime Tri: type) type {
                      .tree = treeFn,
                      .probabilities = probabilitiesFn,
                      .score = @import("cuda_score.zig").Hook(Cuda, Tri).call,

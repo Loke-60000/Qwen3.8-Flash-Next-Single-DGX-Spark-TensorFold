@@ -1,30 +1,29 @@
 diff --git a/docs/environment.md b/docs/environment.md
-index 38b5cbc..c2585e1 100644
+index e69fd174a..8c983800b 100644
 --- a/docs/environment.md
 +++ b/docs/environment.md
-@@ -26,6 +26,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
- | `TF_DRAFT_NODES` | Whole native-size nonnegative count, capped by the drafter's window; zero disables trees |
- | `TF_QMMF_HALF_BELOW` | Whole native-size nonnegative block count; zero disables half tiles; default 96 |
- | `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS` | Exactly `0` or `1`, checked when the CUDA backend starts; default off ([profiles](profiles.md)) |
+@@ -68,6 +68,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TENSORFOLD_LFM2_KV_PAGES` | Exactly `0` or `1`, checked when the CUDA backend starts; unset leases pool pages ([profiles](profiles.md)) |
+ | `TENSORFOLD_LFM3_KV_PAGES` | Exactly `0` or `1`, checked when the CUDA backend starts; unset leases pool pages ([profiles](profiles.md)) |
+ | `TENSORFOLD_UNIFIED_HOST_COUNTS` | Exactly `0` or `1`, checked when the CUDA backend starts. An integrated GPU on Linux admits against `/proc/meminfo` with `1` and against the CUDA pool with `0`; unset, it reads the pool under WSL2 (`WSL_DISTRO_NAME` set) and `/proc/meminfo` otherwise ([Windows](WINDOWS.md)) |
 +| `TENSORFOLD_PROMPT_CACHE_PARTIAL` | Exactly `0` or `1`, checked when the CUDA backend starts; default off ([profiles](profiles.md)) |
  | `TF_HEAD_GEOMETRY` | Whole native-size nonnegative geometry count in the head benchmark |
  | `TF_ROCE_GID_INDEX` | Whole index 0 through 2147483647; unset searches for a RoCE v2 IPv4 GID |
- | `TF_GEMMA4_CHUNK_SOLO` | Gemma 4 on CUDA: a multiple of 512 from 512 through 4096; unset, empty or 512 is off. Checked when the model loads, with the family's own message |
+ | `TF_QWEN35_ATTN_ALL_ROWS` | Qwen3.8 on CUDA: exactly `0` or `1`; unset, empty or `0` keeps the current BF16 decode attention launches. `1` uses the existing rows kernel at every context length and skips the separate partial launch for decode windows wider than one row. The kernel contract compares output bytes against the original dual-launch path |
 diff --git a/docs/profiles.md b/docs/profiles.md
-index 29657eb..38aa9ab 100644
+index ef39e507d..ce2fb54b7 100644
 --- a/docs/profiles.md
 +++ b/docs/profiles.md
-@@ -51,7 +51,8 @@ Coverage includes:
-   with `TENSORFOLD_DORY_KV_PAGES=0` it refuses to load, by both names. With the switch unset, the startup line
-   shows `TENSORFOLD_DORY_KV_PAGES=1 (arithmetic, TF_KV_SHARE)` and kept states carry the same identity as `=1`.
+@@ -53,7 +53,7 @@ Coverage includes:
  - Every CUDA family whose host prompt cache the CUDA host builds (Nemotron, Nemotron Omni, GLM, MiniMax M3, Qwen3.5
--  dense/MoE, Flash Next, Kolibri-1, Gemma 4, Spark2.5, Dory): `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS`, exact `1` only.
-+  dense/MoE, Flash Next, Kolibri-1, Gemma 4, Spark2.5, Dory): `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS` and
-+  `TENSORFOLD_PROMPT_CACHE_PARTIAL`, exact `1` only.
+   dense/MoE, Flash Next, Kolibri-1, Gemma 4, Spark2.5, Dory, LFM2.5-24B-A2B, Muse Spark Open, Ripple,
+   Inkling 2 Mini):
+-  `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS`, exact `1` only.
++  `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS` and `TENSORFOLD_PROMPT_CACHE_PARTIAL`, exact `1` only.
  - Flash Next on CUDA: `TF_FLASHNEXT_KV_PAGES`, `TF_FLASHNEXT_KV_PAGES_ALL`.
  - Dory on CUDA: `TENSORFOLD_DORY_KV_PAGES`, full-attention caches in pool pages unless it is exactly `0`; unset,
    every stream's caches are contiguous and made at open.
-@@ -70,6 +71,12 @@ this registry is unchanged. The two GLM host-memory switches carry
+@@ -78,6 +78,12 @@ this registry is unchanged. The two GLM host-memory switches carry
  `TF_GLM_PROMPT_TAIL` carries [#2226](https://github.com/ashhart/TensorFold/pull/2226)'s. `TF_GLM_KV_HOST_GIB` stays
  outside the registry: it sizes those pages rather than choosing a policy, and its reader keeps its own default.
  
@@ -38,10 +37,10 @@ index 29657eb..38aa9ab 100644
  prompt states are kept, never a token. A new state may then evict only its own conversation's states: kept states
  whose tokens begin the new prompt, that no lookup borrows and that aren't a shared cut or a branch point. A state
 diff --git a/zig/src/core/profile.zig b/zig/src/core/profile.zig
-index ace744e..039e8c2 100644
+index 6e6f83548..a96d582a2 100644
 --- a/zig/src/core/profile.zig
 +++ b/zig/src/core/profile.zig
-@@ -23,6 +23,7 @@ pub const Switch = enum {
+@@ -29,6 +29,7 @@ pub const Switch = enum {
      TF_GLM_PROMPT_STEPS,
      TF_GLM_SHARED,
      TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS,
@@ -49,19 +48,19 @@ index ace744e..039e8c2 100644
      TENSORFOLD_KOLIBRI_KV_PAGES,
      TENSORFOLD_DORY_KV_PAGES,
      GEMMA_DRAFT_BF16,
-@@ -156,6 +157,7 @@ pub const entries = [_]Entry{
-     .{ .id = .TF_GLM_PROMPT_STEPS, .families = &.{"glm5_next"}, .class = .identical, .report_values = &.{"0"}, .effect = "Exact 0 runs rank 0's prompt passes whole, not in chunks", .evidence = "#2370" },
-     .{ .id = .TF_GLM_SHARED, .families = &.{"glm5_next"}, .class = .identical, .report_values = &.{"0"}, .effect = "Exact 0 runs each of rank 0's windows in its own forward", .evidence = "#2370" },
+@@ -176,6 +177,7 @@ pub const entries = [_]Entry{
+     .{ .id = .TF_GLM_PROMPT_STEPS, .families = glm, .class = .identical, .report_values = &.{"0"}, .effect = "Exact 0 runs rank 0's prompt passes whole, not in chunks", .evidence = "#2370" },
+     .{ .id = .TF_GLM_SHARED, .families = glm, .class = .identical, .report_values = &.{"0"}, .effect = "Exact 0 runs each of rank 0's windows in its own forward", .evidence = "#2370" },
      .{ .id = .TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS, .families = cuda_cache, .class = .identical, .syntax = .one, .effect = "A new prompt state that fits only by evicting another conversation's is not kept", .evidence = "#2346" },
 +    .{ .id = .TENSORFOLD_PROMPT_CACHE_PARTIAL, .families = cuda_cache, .class = .identical, .syntax = .one, .effect = "A prompt whose every state passes the cache budget keeps the furthest state the budget holds", .evidence = "gl-lab 0013" },
      .{ .id = .TENSORFOLD_KOLIBRI_KV_PAGES, .families = &.{"kolibri1"}, .class = .arithmetic, .report_values = &.{"0"}, .effect = "Exact 0 disables requested pool pages; other text keeps the option", .evidence = "#2370" },
      .{ .id = .TENSORFOLD_DORY_KV_PAGES, .families = &.{"dory"}, .class = .arithmetic, .syntax = .not_zero, .on_with = .TF_KV_SHARE, .effect = "Present text except exact 0 selects pool pages instead of default windows", .evidence = "#2370" },
      .{ .id = .GEMMA_DRAFT_BF16, .families = &.{ "gemma4", "gemma4_unified" }, .backend = "metal", .class = .debug, .report_values = &.{ "all", "fc", "self_attn.q_proj", "self_attn.k_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.down_proj" }, .effect = "Keep selected drafter stacks in stored BF16 instead of quantizing them", .evidence = "#2370" },
 diff --git a/zig/src/core/prompt_cache.zig b/zig/src/core/prompt_cache.zig
-index c2d8891..1a97007 100644
+index e342a38e5..d13e25e35 100644
 --- a/zig/src/core/prompt_cache.zig
 +++ b/zig/src/core/prompt_cache.zig
-@@ -12,6 +12,7 @@ const interior = @import("prompt_interior.zig");
+@@ -13,6 +13,7 @@ const intermediate = @import("prompt_intermediate.zig");
  const index = @import("prompt_cache_index.zig");
  const forks = @import("prompt_cache_fork.zig");
  pub const others = @import("prompt_cache_others.zig");
@@ -69,16 +68,16 @@ index c2d8891..1a97007 100644
  pub const rows = @import("rows_store.zig");
  /// A family's copy of one state.
  pub const Saved = *anyopaque;
-@@ -127,6 +128,7 @@ pub const Store = struct {
-     hold: bool = false, // memory pressure: lookups plan no marks and keeps refuse, so no new state is kept
-     over: []const u8 = "", // what refusing a state past the whole budget adds: the setting that keeps it otherwise
+@@ -148,6 +149,7 @@ pub const Store = struct {
      keep_others: bool = false, // a new state may evict only its own conversation's states (prompt_cache_others.zig)
+     eviction: Eviction = .main,
+     resume_carry: @import("prompt_cache_decay.zig").Credit = .{},
 +    partial: bool = false, // every mark past the budget: keep the furthest state it holds (prompt_cache_fit.zig)
      repeat_log: @import("prompt_cache_repeat.zig").Log = .{},
      const SHARED_KEYS = 64;
      pub const lookupUserImages = images.lookupUser;
-@@ -322,9 +324,9 @@ pub const Store = struct {
-         if (e == null) s.counts.misses += 1;
+@@ -362,9 +364,9 @@ pub const Store = struct {
+         if (miss.reason != .none) s.miss_counts[@backingInt(miss.reason)] += 1;
          const from = if (e) |x| x.at else 0;
          const ordinary = if (s.active_rewind_at == 0)
 -            try s.fitting(a, try s.marksRewind(a, prompt, from, history_len, 0, shared, starts, spans, if (e) |x| x.last else &.{}))
@@ -89,16 +88,16 @@ index c2d8891..1a97007 100644
          const known_end = if (user_end <= history_len) user_end else 0;
          const marks_ = interior.add(s, a, prompt, from, known_end, rewind_len, starts, spans, ordinary, endpoint, endpoint_bytes, e) catch |err| {
              a.free(ordinary);
-@@ -338,6 +340,7 @@ pub const Store = struct {
-         if (history_len == 0 and primary == 0) for (marks_) |at| {
+@@ -386,6 +388,7 @@ pub const Store = struct {
+         if (history_len == 0 and primary == 0) for (marked) |at| {
              if (at != s.active_rewind_at) primary = @max(primary, at);
          };
-+        primary = fit.primary(s, marks_, primary, from);
-         s.reserve(prompt, born, e, marks_, spans, primary);
-         const fitted = try @import("prompt_cache_reserve.zig").fitting(s, a, prompt, marks_, spans, e, born, primary);
++        primary = fit.primary(s, marked, primary, from);
+         s.reserve(prompt, born, e, marked, spans, primary);
+         const fitted = try @import("prompt_cache_reserve.zig").fitting(s, a, prompt, marked, spans, e, born, primary);
          if (e) |entry| entry.borrowers += 1;
 diff --git a/zig/src/core/prompt_cache_fit.zig b/zig/src/core/prompt_cache_fit.zig
-index 8fd9fb0..1dccbed 100644
+index 8fd9fb05b..1dccbedb2 100644
 --- a/zig/src/core/prompt_cache_fit.zig
 +++ b/zig/src/core/prompt_cache_fit.zig
 @@ -3,21 +3,68 @@ const std = @import("std");
@@ -174,7 +173,7 @@ index 8fd9fb0..1dccbed 100644
  pub fn fittingRewind(s: *pc.Store, a: Allocator, marks_: []const u32, endpoint: u32, rewind: u32, endpoint_bytes: u64) ![]const u32 {
      defer a.free(marks_);
 diff --git a/zig/src/core/prompt_cache_queue_room_test.zig b/zig/src/core/prompt_cache_queue_room_test.zig
-index bf8b33d..f080c5f 100644
+index bf8b33d28..f080c5f9b 100644
 --- a/zig/src/core/prompt_cache_queue_room_test.zig
 +++ b/zig/src/core/prompt_cache_queue_room_test.zig
 @@ -105,3 +105,35 @@ test "queued cache: begin reserves the warm lookahead endpoint after releasing i
@@ -214,7 +213,7 @@ index bf8b33d..f080c5f 100644
 +    try std.testing.expectEqualSlices(u32, &.{3}, plain);
 +}
 diff --git a/zig/src/core/prompt_cache_rewind_test.zig b/zig/src/core/prompt_cache_rewind_test.zig
-index b14b0a3..d00f5e6 100644
+index b14b0a3f7..d00f5e6a4 100644
 --- a/zig/src/core/prompt_cache_rewind_test.zig
 +++ b/zig/src/core/prompt_cache_rewind_test.zig
 @@ -201,3 +201,36 @@ test "the warm pass after a turn keeps that turn's rewind state, though it resum
@@ -255,10 +254,10 @@ index b14b0a3..d00f5e6 100644
 +    try std.testing.expectEqual(@as(usize, 0), p.marks.len);
 +}
 diff --git a/zig/src/native/cuda_kv_pool.zig b/zig/src/native/cuda_kv_pool.zig
-index 40e4799..ce90043 100644
+index d36f1d2e6..4d4b19416 100644
 --- a/zig/src/native/cuda_kv_pool.zig
 +++ b/zig/src/native/cuda_kv_pool.zig
-@@ -241,6 +241,7 @@ pub fn kept(comptime F: type, loaded: anytype, paged: ?Plan, o: api.Open, room:
+@@ -245,6 +245,7 @@ pub fn kept(comptime F: type, loaded: anytype, paged: ?Plan, o: api.Open, room:
  pub fn store(comptime F: type, s: *api.prompt_cache.Store, loaded: anytype, k: Kept) !void {
      s.over = @import("cuda_prompt_pages.zig").hint(F, loaded); // a state past the budget: the setting keeping it
      s.keep_others = api.prompt_cache.others.fromEnv(); // =1: a new state evicts only its own conversation's states
@@ -267,31 +266,22 @@ index 40e4799..ce90043 100644
      if (comptime @hasDecl(F, "snap_place")) F.snap_place(loaded.target, k.host);
      s.most = if (k.host) k.most else k.snaps;
 diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
-index 4738441..eaa6302 100644
+index f44a4c7eb..4d97d1bc0 100644
 --- a/zig/src/platform/environment.zig
 +++ b/zig/src/platform/environment.zig
-@@ -47,6 +47,7 @@ pub const rules = [_]Rule{
-     .{ .name = "TF_DRAFT_NODES", .scope = .cuda, .kind = .size, .forms = "a whole nonnegative native-size node count (capped by the drafter's window)" },
-     .{ .name = "TF_QMMF_HALF_BELOW", .scope = .cuda, .kind = .size, .forms = "a whole nonnegative native-size block count (0 disables half tiles)" },
-     .{ .name = "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
+@@ -107,6 +107,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TENSORFOLD_LFM2_KV_PAGES", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (unset leases pool pages)" },
+     .{ .name = "TENSORFOLD_LFM3_KV_PAGES", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (unset leases pool pages)" },
+     .{ .name = "TENSORFOLD_UNIFIED_HOST_COUNTS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (an integrated GPU on Linux: 1 counts /proc/meminfo, 0 the CUDA pool)" },
 +    .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
      .{ .name = "TF_ROCE_GID_INDEX", .scope = .cuda, .kind = .u32, .forms = "a whole GID index from 0 to 2147483647" },
-     .{ .name = "TF_GEMMA4_CHUNK_SOLO", .scope = .gemma4, .kind = .size, .forms = "a solo prompt pass's rows, a multiple of 512 up to 4096" },
-     .{ .name = "TF_DRAMA_PREFILL_ROWS", .scope = .drama3, .kind = .u32, .trim = " ", .forms = "whole prompt rows a chunk, 1 through 1024 (checked when a Drama 3 checkpoint opens)" },
+     .{ .name = "TF_QWEN35_CHUNK_SOLO", .scope = .cuda, .kind = .size, .forms = "a solo prompt pass's rows, 4096 (off) or 8192" },
+     .{ .name = "TF_ROCE_HCA", .scope = .cuda, .kind = .names, .max = 2, .forms = "one or two RDMA device names, comma-separated (the RoCE all-gather stripes over at most two)" },
 diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
-index 7263482..d226f1e 100644
+index 0e28ea83b..1c343e836 100644
 --- a/zig/src/platform/environment_test.zig
 +++ b/zig/src/platform/environment_test.zig
-@@ -63,6 +63,8 @@ const valid = [_]Case{
-     .{ .name = "TF_QMMF_HALF_BELOW", .raw = "0", .n = 0 },
-     .{ .name = "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", .raw = "0", .n = 0 },
-     .{ .name = "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", .raw = "1", .n = 1 },
-+    .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .raw = "0", .n = 0 },
-+    .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .raw = "1", .n = 1 },
-     .{ .name = "TF_ROCE_GID_INDEX", .raw = "2147483647", .n = 2147483647 },
-     .{ .name = "TF_DRAMA_PREFILL_ROWS", .raw = " 128 ", .n = 128 },
-     .{ .name = "TF_DRAMA_REFERENCE_CACHE", .raw = "0", .n = 0 },
-@@ -215,16 +217,17 @@ test "environment: word switches take 0 and 1 and the word forms in any case; ex
+@@ -180,16 +180,17 @@ test "environment: word switches take 0 and 1 and the word forms in any case; ex
      try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_KV_SPLIT", "true"));
  }
  
@@ -317,4 +307,17 @@ index 7263482..d226f1e 100644
 -    try t.expect(try e.value(bool, name, "1", false));
  }
  
- test "environment: real settings are finite, keep their lower bound and optional cap, and read as floats" {
+ test "environment: LFM2's and LFM3's page switches are exact 0 or 1, refused by name, and unset keeps pages on" {
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index 51b55f275..1fd7bf997 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -103,6 +103,8 @@ pub const valid = [_]Case{
+     .{ .name = "TF_HY4_MEM_FLOOR_GIB", .raw = "10", .n = 10 },
+     .{ .name = "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", .raw = "0", .n = 0 },
+     .{ .name = "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", .raw = "1", .n = 1 },
++    .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .raw = "0", .n = 0 },
++    .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .raw = "1", .n = 1 },
+     .{ .name = "TF_PROMPT_INTERMEDIATE", .raw = "0", .n = 0 },
+     .{ .name = "TF_PROMPT_INTERMEDIATE", .raw = "1", .n = 1 },
+     .{ .name = "TF_Q35_DFLASH_ABSORB_BATCH", .raw = "0", .n = 0 },

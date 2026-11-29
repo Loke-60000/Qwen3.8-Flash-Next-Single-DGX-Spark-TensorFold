@@ -45,7 +45,8 @@ def one(text: str, pattern: str) -> str:
 numbers = sorted(int(p.name[:4]) for p in (ROOT / "patches").glob("[0-9][0-9][0-9][0-9]-*.patch"))
 check(
     "patches/ is one unbroken series that includes the video patch",
-    ([] if numbers == list(range(1, len(numbers) + 1)) else [f"patch numbers are {numbers}, expected 1..{len(numbers)}"])
+    # consecutive, not from 1: a patch upstream took in (0001 since v1.3.7) leaves the series and the rest keep their numbers
+    ([] if numbers and numbers == list(range(numbers[0], numbers[0] + len(numbers))) else [f"patch numbers are {numbers}, not consecutive"])
     + ([] if list((ROOT / "patches").glob("0005-*video*.patch")) else ["no 0005 video patch in patches/"]),
 )
 

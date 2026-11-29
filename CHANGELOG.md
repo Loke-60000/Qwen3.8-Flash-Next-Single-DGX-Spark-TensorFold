@@ -1,9 +1,25 @@
 # Changelog
 
-Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.2.7-93a2e93`, built by
-`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/`: MiaAI-Lab's 0001 to 0005 and the lab's 0006 to 0013.
+Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.3.7-b336654`, built by
+`scripts/prepare.sh` from TensorFold v1.3.7 (`b3366549`) plus `patches/`: MiaAI-Lab's 0002 to 0005 and the lab's 0006 to 0020.
 
 ## Unreleased
+
+**2026-11-29: TensorFold v1.3.7 (`b3366549`), with the patches replayed on it and two new ones (`0019`, `0020`).**
+- `0001` (NVIDIA's quantized vision tower) is gone: v1.3.7 ships the same decoder and tests. `0002` to `0018` are the
+  commits of [Lokinfer](https://github.com/Loke-60000/lokinfer/tree/main-gl) `main-gl` on v1.3.7, and `0018` now also
+  carries two fixes: a chat shorter than one page resumes its history again under `TF_KV_SHARE` (15 short requests at
+  once: 466 ms to the first token instead of 1,162), and admission counts only the pages eviction can free.
+- `0019` documents the patches' settings, so TensorFold's environment-names check passes. `0020` adds
+  `TENSORFOLD_ROWS_KEY_FILE`: the disk tier's files are encrypted with AES-256-GCM. `ROWS_KEY_FILE` in `.env` points at
+  a key file outside `SPILL_DIR`; `start.sh` mounts it read-only.
+- v1.3.7's own defaults now match two of this recipe's settings: `TF_FLASHNEXT_CHUNK=3072` and the 4-bit draft head.
+  Grammar library from the v1.3.7 release archive (SHA-256 `9487e83d…`).
+- Checked on the Spark with an image of the same tree: 27 of 27 replies identical to the v1.2.7 build's, `exact.py`
+  (also with a 3k pad) and `toolcheck.py` pass, the swarm comparison matches, and with a key none of the 180 disk files
+  written holds the prompt's token run (1 file does without a key). Applying `patches/` to `b3366549` gives the tested
+  engine tree.
+- No image of this patch set is published yet, so `prepare.sh` builds it locally until `IMAGE_TAG` is pinned again.
 
 **2026-11-29: `TENSORFOLD_ROWS_RETURNING=1` spares the SSD (`0018`).** With shared pages, the disk tier wrote every
 evicted state of 16K tokens or more, so one run of long one-off prompts spent 23.4 GiB of the day's 24 GiB budget.
