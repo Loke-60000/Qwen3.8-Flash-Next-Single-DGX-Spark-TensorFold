@@ -19,7 +19,8 @@ Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:
   (also with a 3k pad) and `toolcheck.py` pass, the swarm comparison matches, and with a key none of the 180 disk files
   written holds the prompt's token run (1 file does without a key). Applying `patches/` to `b3366549` gives the tested
   engine tree.
-- No image of this patch set is published yet, so `prepare.sh` builds it locally until `IMAGE_TAG` is pinned again.
+- Published as `ghcr.io/loke-60000/qwen3.8-flash-next-single-dgx-spark-tensorfold:v1.3.7-b336654-d7f5229af8b5`
+  (`sha256:80fa8b9b…`), pinned by digest in `scripts/config.sh`.
 
 **2026-11-29: `TENSORFOLD_ROWS_RETURNING=1` spares the SSD (`0018`).** With shared pages, the disk tier wrote every
 evicted state of 16K tokens or more, so one run of long one-off prompts spent 23.4 GiB of the day's 24 GiB budget.
