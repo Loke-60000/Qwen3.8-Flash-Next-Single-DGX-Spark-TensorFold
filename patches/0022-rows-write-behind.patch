@@ -1,0 +1,1142 @@
+diff --git a/docs/api.md b/docs/api.md
+index d3efa203e..ef78bca27 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -1642,6 +1642,9 @@ families take both flags, and so do Nemotron, the Qwen hybrids, Flash Next, Gemm
+ others refuse them at startup. Without either flag nothing changes, and the routes below stay off.
+ `TENSORFOLD_ROWS_SYNC=1` selects the previous synchronous writer for comparisons; its block and state files have the
+ same bytes. That comparison writer retains blocking I/O; the bounded disk wait uses the threaded writer.
++With `TF_KV_SHARE`, `TENSORFOLD_ROWS_ASYNC=1` writes each evicted state behind instead: the engine copies it out a
++block or 16 MiB at a time between rounds and a writer thread writes the pieces, so the streams decoding meanwhile do
++not stop. The state's pages stay in use until its last piece is out, and a request that needs them waits for that.
+ `TF_IMPRINT_VERIFY=1` reads threaded writes back against their owned staging before publication.
+ 
+ On CUDA, Nemotron, the Qwen3.5 hybrids, Flash Next, Gemma 4, Dory and Spark2.5 take `--spill-gib` and
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 9e3a361db..e0fd9300f 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -255,6 +255,7 @@ reports the setting's own value, does not count as logging.
+ | `TENSORFOLD_RESTORE_PREFETCH` | release, tool, test | other |
+ | `TENSORFOLD_RESTORE_PREFETCH_GIB` | release, tool, test | other |
+ | `TENSORFOLD_RESTORE_PREFETCH_MS` | release, tool, test | other |
++| `TENSORFOLD_ROWS_ASYNC` | release, tool, test | other |
+ | `TENSORFOLD_ROWS_KEY_FILE` | release, tool, test | loads |
+ | `TENSORFOLD_ROWS_MIN_TOKENS` | release, tool, test | other |
+ | `TENSORFOLD_ROWS_RETURNING` | release, tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 70fe81ad4..b8b760e31 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -70,6 +70,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TENSORFOLD_UNIFIED_HOST_COUNTS` | Exactly `0` or `1`, checked when the CUDA backend starts. An integrated GPU on Linux admits against `/proc/meminfo` with `1` and against the CUDA pool with `0`; unset, it reads the pool under WSL2 (`WSL_DISTRO_NAME` set) and `/proc/meminfo` otherwise ([Windows](WINDOWS.md)) |
+ | `TENSORFOLD_PROMPT_CACHE_PARTIAL` | Exactly `0` or `1`, checked when the CUDA backend starts; default off ([profiles](profiles.md)) |
+ | `TENSORFOLD_ROWS_RETURNING` | Exactly `0` or `1`, checked when the CUDA backend starts; default off. `1`: `TF_KV_SHARE`'s disk tier writes only states of conversations that came back ([profiles](profiles.md)) |
++| `TENSORFOLD_ROWS_ASYNC` | Exactly `0` or `1`, checked when the CUDA backend starts; default off. `1`: a state that `TF_KV_SHARE`'s store evicts is written to its disk tier behind the decoding streams, not before the eviction returns. Between rounds the engine copies a block or 16 MiB of the state into host memory, and a writer thread writes it, with at most four such pieces waiting. The state's pages stay in use until its last piece is copied out, so a request that needs them waits for that, and no other state is evicted meanwhile. A lookup that would read the state back waits until its file is whole. Off: the eviction writes the state before it returns, as before |
+ | `TENSORFOLD_ROWS_KEY_FILE` | The path of a file that holds a 256-bit key, as 32 raw bytes or 64 hex digits. The prompt states written to disk are then encrypted with it ([API](api.md#conversations-on-disk)). When this is unset or empty, the files are written as before. If the file cannot be read or holds no key in either form, the disk store does not open; the message names this setting but never shows the path or what the file holds |
+ | `TENSORFOLD_DECISION_IDS` | `id=base` entries: decision-only model ids scored through their base model or identity ([api](api.md#decisions)) |
+ | `TENSORFOLD_DECISION_ROWS` | Prompt rows a round decision scores feed while other streams decode; a whole number, default 256 |
+diff --git a/zig/src/core/lane_host_rows.zig b/zig/src/core/lane_host_rows.zig
+index 8c64c81da..f1626dee9 100644
+--- a/zig/src/core/lane_host_rows.zig
++++ b/zig/src/core/lane_host_rows.zig
+@@ -38,6 +38,7 @@ pub fn answer(h: *LaneHost) void {
+     if (h.cache) |store| if (store.disk) |r| {
+         if (!r.sync_writes) _ = rows.write.step(r);
+     };
++    if (behind(h)) |r| _ = rows.behind.pump(r); // pieces of an evicted state copied out between rounds
+     h.lock();
+     const list = h.disk.take(h.gpa);
+     // a flush waits for the requests in flight to end; admit.pick and the planner hold new ones meanwhile
+@@ -79,8 +80,21 @@ pub fn step(h: *LaneHost) void {
+     _ = rows.write.step(h.cache.?.disk.?);
+ }
+ 
++/// TF_KV_SHARE's disk tier when it writes evicted states behind (TENSORFOLD_ROWS_ASYNC=1).
++fn behind(h: *const LaneHost) ?*rows.Rows {
++    const s = h.shared orelse return null;
++    const r = s.disk orelse return null;
++    return if (r.behind != null) r else null;
++}
++
+ /// The engine loop's idle turn (under the lock): when `ready`, the lock let go and one block written; true if so.
++/// A state written behind goes first, whatever waits: a request may wait for the pages it gives back.
+ pub fn idle(h: *LaneHost) bool {
++    if (behind(h)) |r| if (r.behind.?.busy()) {
++        h.unlock();
++        if (!rows.behind.pump(r)) rows.write.io.nap();
++        return true;
++    };
+     if (!ready(h)) return false;
+     h.unlock();
+     step(h);
+diff --git a/zig/src/core/prompt_radix_test.zig b/zig/src/core/prompt_radix_test.zig
+index 13a1ecaa7..76a4665eb 100644
+--- a/zig/src/core/prompt_radix_test.zig
++++ b/zig/src/core/prompt_radix_test.zig
+@@ -617,9 +617,10 @@ test "returning_only: an evicted state is written once its conversation came bac
+     s.limit(.{ .pages = 40, .snaps = 1 }); // one state at a time: each keep evicts the last
+     const Written = struct {
+         ats: std.ArrayList(u32) = .empty,
+-        fn call(ctx: *anyopaque, _: []const u32, at: u32, _: Saved, _: []const u32) void {
++        fn call(ctx: *anyopaque, _: []const u32, at: u32, _: Saved, _: []const u32, _: bool) bool {
+             const w: *@This() = @ptrCast(@alignCast(ctx));
+             w.ats.append(std.testing.allocator, at) catch unreachable;
++            return false;
+         }
+     };
+     var written: Written = .{};
+diff --git a/zig/src/core/prompt_radix_tree.zig b/zig/src/core/prompt_radix_tree.zig
+index 019fa00e2..0bcf4216b 100644
+--- a/zig/src/core/prompt_radix_tree.zig
++++ b/zig/src/core/prompt_radix_tree.zig
+@@ -120,9 +120,11 @@ pub const Hit = struct {
+ };
+ 
+ /// TF_KV_SHARE's disk tier: a state written before it goes (its tokens and `ahead` more, its pages in token order).
++/// `leaving`: the tree drops the state next, so the spill may take its snapshot and write it behind (true: taken, the
++/// tree must not drop it); else the state stays (a closing server's) and is written now.
+ pub const Spill = struct {
+     ctx: *anyopaque,
+-    call: *const fn (ctx: *anyopaque, tokens: []const u32, at: u32, saved: Saved, pages: []const u32) void,
++    call: *const fn (ctx: *anyopaque, tokens: []const u32, at: u32, saved: Saved, pages: []const u32, leaving: bool) bool,
+ };
+ 
+ pub const Node = struct {
+@@ -442,9 +444,9 @@ pub const Tree = struct {
+ 
+     /// Frees the state at `n` (written to disk first with a spill), and the nodes below nothing keeps.
+     pub fn evict(t: *Tree, n: *Node) void {
+-        const e = n.entry orelse return;
++        var e = n.entry orelse return;
+         std.debug.assert(n.pins == 0); // a keep or a restore in progress
+-        t.spillOne(n);
++        if (t.spillOne(n, true)) e.saved = null; // the disk tier's now: it drops the snapshot once written
+         n.entry = null; // out of the tree before its pages go: a release's notice may walk the tree (`frees`)
+         t.dropEntry(e);
+         t.snaps -= 1;
+@@ -472,21 +474,22 @@ pub const Tree = struct {
+     }
+ 
+     fn spillBelow(t: *Tree, n: *Node) void {
+-        if (n.entry != null) t.spillOne(n);
++        if (n.entry != null) _ = t.spillOne(n, false);
+         for (n.kids.items) |k| t.spillBelow(k);
+     }
+ 
+     /// The state at `n` to the spill with its tokens and pages from the root; no memory for them: it is not written.
+     /// Only a legacy snapshot of text in the default Ns over one page id a page goes (a disk state matches by tokens).
+-    fn spillOne(t: *Tree, n: *Node) void {
+-        const s = t.spill orelse return;
+-        const e = n.entry orelse return;
+-        const saved = e.saved orelse return;
+-        if (t.per != 1 or e.parts.len != 0 or n.images.len != 0 or !std.meta.eql(n.ns, Ns{})) return;
++    /// Whether the spill took its snapshot (`leaving` only).
++    fn spillOne(t: *Tree, n: *Node, leaving: bool) bool {
++        const s = t.spill orelse return false;
++        const e = n.entry orelse return false;
++        const saved = e.saved orelse return false;
++        if (t.per != 1 or e.parts.len != 0 or n.images.len != 0 or !std.meta.eql(n.ns, Ns{})) return false;
+         const np = n.end / t.page;
+-        const tokens = t.gpa.alloc(u32, n.end + t.ahead) catch return;
++        const tokens = t.gpa.alloc(u32, n.end + t.ahead) catch return false;
+         defer t.gpa.free(tokens);
+-        const pages = t.gpa.alloc(u32, np) catch return;
++        const pages = t.gpa.alloc(u32, np) catch return false;
+         defer t.gpa.free(pages);
+         var w: ?*Node = n;
+         while (w) |x| : (w = x.parent) if (x.parent) |p| {
+@@ -497,9 +500,9 @@ pub const Tree = struct {
+         if (t.returning_only and !(e.returning or e.hit or e.shared)) {
+             t.gone.add(tokens[0..n.end]);
+             t.unwritten += 1;
+-            return;
++            return false;
+         }
+-        s.call(s.ctx, tokens, n.end, saved, pages);
++        return s.call(s.ctx, tokens, n.end, saved, pages, leaving);
+     }
+ 
+     /// Removes `start` and its parents while they hold no state and have nothing below them.
+diff --git a/zig/src/core/rows_all_test.zig b/zig/src/core/rows_all_test.zig
+index c85807aa4..031f45017 100644
+--- a/zig/src/core/rows_all_test.zig
++++ b/zig/src/core/rows_all_test.zig
+@@ -11,6 +11,7 @@ test {
+     _ = @import("rows_expiry_test.zig");
+     _ = @import("rows_borrowed_test.zig");
+     _ = @import("rows_async_test.zig");
++    _ = @import("rows_behind_test.zig");
+     _ = @import("rows_close_test.zig");
+     _ = @import("rows_stage_test.zig");
+     _ = @import("rows_select_test.zig");
+diff --git a/zig/src/core/rows_behind.zig b/zig/src/core/rows_behind.zig
+new file mode 100644
+index 000000000..6d6f0dd21
+--- /dev/null
++++ b/zig/src/core/rows_behind.zig
+@@ -0,0 +1,440 @@
++//! TENSORFOLD_ROWS_ASYNC=1: an evicted state written behind, so the streams decoding meanwhile never wait on the disk.
++//! Between rounds the engine copies its image out a block or a 16 MiB piece at a time (rows_write_sync's units, no
++//! whole-state copy), a writer thread writes the pieces, and the state's memory goes back once its last piece is out.
++//! A state is published, as every write is, only once its file is whole: a lookup never finds a half-written one.
++const std = @import("std");
++const pc = @import("prompt_cache.zig");
++const image = @import("rows_image.zig");
++const chain = @import("rows_chain.zig");
++const file = @import("rows_file.zig");
++const sync = @import("rows_write_sync.zig");
++const io = @import("rows_io.zig");
++const seal = @import("rows_seal.zig");
++const rows_store = @import("rows_store.zig");
++const Rows = rows_store.Rows;
++const Span = @import("cache_modes.zig").Span;
++
++/// Pieces copied out and not yet written, at most: the host memory the writer holds.
++pub const depth = 4;
++
++/// TENSORFOLD_ROWS_ASYNC=1 (exactly 1; unset, empty and 0 are off; the environment check refuses anything else).
++pub fn fromEnv() bool {
++    const v = @import("sys").c.getenv("TENSORFOLD_ROWS_ASYNC") orelse return false;
++    return std.mem.eql(u8, std.mem.span(v), "1");
++}
++
++/// A state handed over: the evicted entry (its tokens, position and snapshot) and what gives its memory back.
++pub const Handoff = struct { entry: *pc.Entry, release: Release };
++
++/// Called once, on the engine thread, when nothing reads the state any more: its last piece copied out, or the write
++/// given up. The entry and everything it names belong to the callee from then on.
++pub const Release = struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque, e: *pc.Entry) void };
++
++const Kind = enum { block, piece, state, abort };
++
++/// One unit for the writer: a whole block file, a piece of a state's own file, its end, or a state given up.
++const Op = struct {
++    kind: Kind,
++    name: chain.Name,
++    bytes: []u8 = &.{}, // io.allocator's, freed by the engine once reaped
++    trailer: file.Trailer = undefined,
++    meta: []const []const u8 = &.{},
++    written: u64 = 0,
++    failure: ?anyerror = null,
++};
++
++/// The writer thread and the ring of ops between it and the engine (one producer, one consumer).
++const Pipe = struct {
++    ops: [depth]Op = undefined,
++    pushed: std.atomic.Value(u32) = .init(0),
++    done: std.atomic.Value(u32) = .init(0),
++    reaped: u32 = 0, // the engine's alone
++    stopped: std.atomic.Value(bool) = .init(false),
++    dir: [:0]u8,
++    key: ?seal.Key,
++    file_io: file.IO,
++    state: ?file.Writer = null, // the thread's alone: the state file being written
++    poisoned: bool = false, // the thread's alone: an op of this state failed, so its file is never finished
++    thread: std.Thread = undefined,
++
++    fn room(p: *const Pipe) bool {
++        return p.pushed.load(.monotonic) - p.reaped < depth;
++    }
++
++    fn push(p: *Pipe, op: Op) void {
++        const n = p.pushed.load(.monotonic);
++        std.debug.assert(n - p.reaped < depth);
++        p.ops[n % depth] = op;
++        p.pushed.store(n + 1, .release);
++    }
++
++    /// The oldest op the thread finished, not yet reaped.
++    fn finished(p: *Pipe) ?*Op {
++        if (p.reaped == p.done.load(.acquire)) return null;
++        return &p.ops[p.reaped % depth];
++    }
++
++    fn run(p: *Pipe) void {
++        while (true) {
++            const n = p.done.load(.monotonic);
++            if (n == p.pushed.load(.acquire)) {
++                if (p.stopped.load(.acquire)) break;
++                io.nap();
++                continue;
++            }
++            const op = &p.ops[n % depth];
++            const ends = op.kind == .state or op.kind == .abort;
++            if (p.poisoned) op.failure = error.Cancelled else p.write(op) catch |err| {
++                op.failure = err;
++                p.poisoned = true;
++            };
++            if (op.failure != null or ends) if (p.state) |*w| {
++                if (op.failure != null or op.kind == .abort) w.abort();
++                p.state = null;
++            };
++            if (ends) p.poisoned = false; // the next op is the next state's
++            p.done.store(n + 1, .release);
++        }
++        if (p.state) |*w| w.abort();
++    }
++
++    fn write(p: *Pipe, op: *Op) !void {
++        switch (op.kind) {
++            .block => {
++                var w = try file.Writer.open(p.dir, &chain.hex(op.name), ".blk", p.key);
++                errdefer w.abort();
++                w.io = p.file_io;
++                try w.append(op.bytes);
++                op.written = try w.finish(op.trailer, &.{}, false);
++            },
++            .piece => try (try p.stateWriter(op.name)).append(op.bytes),
++            .state => op.written = try (try p.stateWriter(op.name)).finish(op.trailer, op.meta, true),
++            .abort => {},
++        }
++    }
++
++    /// The state file being written, opened at its first piece.
++    fn stateWriter(p: *Pipe, name: chain.Name) !*file.Writer {
++        if (p.state == null) {
++            p.state = try file.Writer.open(p.dir, &chain.hex(name), ".st", p.key);
++            p.state.?.io = p.file_io;
++        }
++        return &p.state.?;
++    }
++};
++
++/// The state being written: its job (rows_write_sync's), what the state file's metadata and the index need once the
++/// entry is gone, and how far the copying and the writing got.
++const Current = struct {
++    job: *sync.Job,
++    handoff: Handoff,
++    released: bool = false,
++    at: u32,
++    shared: bool,
++    tokens: []u32,
++    spans: []Span,
++    counts: [3]u32,
++    meta: [4][]const u8,
++    pushed_end: bool = false, // its state op, or its abort, is in the ring
++    out: u32 = 0, // its ops in the ring, not reaped
++    failure: ?anyerror = null,
++};
++
++pub const Behind = struct {
++    waiting: std.ArrayList(Handoff) = .empty,
++    current: ?*Current = null,
++    pipe: *Pipe,
++    ended: u64 = 0, // states that left the writer, written or not, in the order they were handed over
++
++    /// Copied-out bytes not yet written and states not yet released: whether anything waits on the writer.
++    pub fn busy(b: *const Behind) bool {
++        return b.current != null or b.waiting.items.len > 0;
++    }
++
++    /// Whether a handed state still holds its memory: not all of it copied out yet.
++    pub fn holds(b: *const Behind) bool {
++        return b.waiting.items.len > 0 or (if (b.current) |c| !c.released else false);
++    }
++};
++
++/// The writer for `r`'s evictions, its thread started.
++pub fn open(r: *Rows) !void {
++    std.debug.assert(r.behind == null);
++    const b = try r.gpa.create(Behind);
++    errdefer r.gpa.destroy(b);
++    const p = try r.gpa.create(Pipe);
++    errdefer r.gpa.destroy(p);
++    p.* = .{ .dir = try r.gpa.dupeSentinel(u8, r.dir, 0), .key = r.key, .file_io = r.file_io };
++    errdefer r.gpa.free(p.dir);
++    p.thread = try std.Thread.spawn(.{}, Pipe.run, .{p});
++    b.* = .{ .pipe = p };
++    r.behind = b;
++}
++
++/// `h` waits its turn; from now on its state is the writer's until its release.
++pub fn hand(r: *Rows, h: Handoff) void {
++    const b = r.behind.?;
++    if (!@import("rows_write.zig").worth(r, h.entry)) return h.release.call(h.release.ctx, h.entry); // as an inline write
++    b.waiting.append(r.gpa, h) catch {
++        r.counts.skipped += 1;
++        pc.note("imprint: {d} evicted tokens stay unwritten (OutOfMemory)", .{h.entry.at});
++        h.release.call(h.release.ctx, h.entry);
++    };
++}
++
++/// The engine's turn between rounds: finished writes published, then pieces copied out while the writer has room.
++/// Whether it did anything.
++pub fn pump(r: *Rows) bool {
++    const b = r.behind orelse return false;
++    var did = reap(r, b);
++    while (b.pipe.room()) {
++        const c = b.current orelse {
++            if (b.waiting.items.len == 0) break;
++            begin(r, b, b.waiting.orderedRemove(0));
++            did = true;
++            continue;
++        };
++        if (c.pushed_end) break;
++        if (c.failure == null) produce(r, b, c) else end(b, c); // the rest is not written: the writer drops its file
++        did = true;
++    }
++    return did;
++}
++
++/// Every state that `prompt` would read back once written, written now: a lookup waits for it rather than prefill
++/// what the disk is about to hold. Whether it waited.
++pub fn settle(r: *Rows, prompt: []const u32) bool {
++    const b = r.behind orelse return false;
++    var last: ?u64 = null; // the order of the last state it extends: those before it go first
++    if (b.current) |c| if (extends(prompt, c.tokens)) {
++        last = b.ended;
++    };
++    const first = b.ended + @intFromBool(b.current != null);
++    for (b.waiting.items, first..) |h, k| if (extends(prompt, h.entry.tokens)) {
++        last = k;
++    };
++    const target = last orelse return false;
++    const t0 = io.nowNs();
++    while (b.ended <= target) if (!pump(r)) io.nap();
++    pc.note("imprint: a lookup waited {d:.0} ms for the disk write of a state it reads back", .{@as(f64, @floatFromInt(io.nowNs() - t0)) / 1e6});
++    return true;
++}
++
++fn extends(prompt: []const u32, tokens: []const u32) bool {
++    return tokens.len <= prompt.len and std.mem.eql(u32, prompt[0..tokens.len], tokens);
++}
++
++/// Every state written, or `deadline_ns` (monotonic) passed: the states left are given up and released.
++pub fn drain(r: *Rows, deadline_ns: i128) void {
++    const b = r.behind orelse return;
++    while (b.busy() and io.nowNs() < deadline_ns) {
++        if (!pump(r)) io.nap();
++    }
++    if (b.busy()) pc.note("imprint: the stop's deadline passed with {d} evicted states unwritten", .{b.waiting.items.len + @intFromBool(b.current != null)});
++    abort(r);
++}
++
++/// Every state given up and released, the writer idle (a store that forgets all, or stops).
++pub fn abort(r: *Rows) void {
++    const b = r.behind orelse return;
++    for (b.waiting.items) |h| h.release.call(h.release.ctx, h.entry);
++    b.ended += b.waiting.items.len;
++    b.waiting.clearRetainingCapacity();
++    while (b.current) |c| {
++        if (c.failure == null) c.failure = error.Cancelled;
++        if (!c.pushed_end and b.pipe.room()) end(b, c);
++        if (!reap(r, b)) io.nap();
++    }
++}
++
++/// The state's abort in the ring: the writer drops its file; nothing reads the state any more.
++fn end(b: *Behind, c: *Current) void {
++    b.pipe.push(.{ .kind = .abort, .name = c.job.name });
++    c.out += 1;
++    c.pushed_end = true;
++    release(c);
++}
++
++/// The writer stopped and freed (the store closes); every state given up first.
++pub fn close(r: *Rows) void {
++    const b = r.behind orelse return;
++    abort(r);
++    b.pipe.stopped.store(true, .release);
++    b.pipe.thread.join();
++    r.gpa.free(b.pipe.dir);
++    if (b.pipe.key) |*k| std.crypto.secureZero(u8, k);
++    r.gpa.destroy(b.pipe);
++    b.waiting.deinit(r.gpa);
++    r.gpa.destroy(b);
++    r.behind = null;
++}
++
++/// Whether the state being written names the block of stem `n` (collection keeps it meanwhile).
++pub fn wanted(r: *const Rows, n: chain.Stem) bool {
++    const b = r.behind orelse return false;
++    const c = b.current orelse return false;
++    for (c.job.wants) |w| if (std.mem.eql(u8, w.name[0..16], &n)) return true;
++    return false;
++}
++
++/// `h` made the state being written: on disk already, or past budget, cap or floor, it is released unwritten.
++fn begin(r: *Rows, b: *Behind, h: Handoff) void {
++    const e = h.entry;
++    const j = (sync.prepare(r, .{ .entry = e, .starts = &.{} }) catch |err| return refuse(r, b, h, err)) orelse {
++        b.ended += 1;
++        h.release.call(h.release.ctx, e); // on disk already
++        return;
++    };
++    sync.admit(r, j) catch |err| {
++        sync.discard(r, j, true);
++        return refuse(r, b, h, err);
++    };
++    const c = r.gpa.create(Current) catch |err| {
++        sync.discard(r, j, true);
++        return refuse(r, b, h, err);
++    };
++    c.* = .{ .job = j, .handoff = h, .at = e.at, .shared = e.shared, .tokens = &.{}, .spans = &.{}, .counts = undefined, .meta = undefined };
++    c.tokens = r.gpa.dupe(u32, e.tokens) catch |err| return failBegin(r, b, c, err);
++    c.spans = r.gpa.dupe(Span, e.decode_spans) catch |err| return failBegin(r, b, c, err);
++    c.counts = .{ @intCast(c.tokens.len), @intCast(c.spans.len), @intCast(j.starts.len) };
++    c.meta = .{ std.mem.sliceAsBytes(&c.counts), std.mem.sliceAsBytes(c.tokens), std.mem.sliceAsBytes(c.spans), std.mem.sliceAsBytes(j.starts) };
++    b.current = c;
++}
++
++fn failBegin(r: *Rows, b: *Behind, c: *Current, err: anyerror) void {
++    const h = c.handoff;
++    sync.discard(r, c.job, true);
++    r.gpa.free(c.tokens);
++    r.gpa.free(c.spans);
++    r.gpa.destroy(c);
++    refuse(r, b, h, err);
++}
++
++fn refuse(r: *Rows, b: *Behind, h: Handoff, err: anyerror) void {
++    b.ended += 1;
++    r.counts.skipped += 1;
++    pc.note("imprint: {d} evicted tokens stay unwritten ({s})", .{ h.entry.at, @errorName(err) });
++    h.release.call(h.release.ctx, h.entry);
++}
++
++/// The next unit copied out of the state into the ring: a block the disk lacks, a piece of its own file, then its end
++/// (the state released first: nothing reads it after its last piece).
++fn produce(r: *Rows, b: *Behind, c: *Current) void {
++    const op = next(r, c) catch |err| {
++        c.failure = err;
++        return end(b, c);
++    };
++    b.pipe.push(op);
++    c.out += 1;
++    if (op.kind == .state) c.pushed_end = true;
++}
++
++fn next(r: *Rows, c: *Current) !Op {
++    const j = c.job;
++    const e = c.handoff.entry;
++    if (r.img.whole) |whole| if (!whole(r.family.ptr, e.saved)) return error.NotWhole;
++    while (j.next < j.wants.len and r.blocks.contains(chain.stem(j.wants[j.next].name))) j.next += 1;
++    if (j.next < j.wants.len) {
++        const w = j.wants[j.next];
++        j.next += 1;
++        var ranges: std.ArrayList(image.Range) = .empty;
++        defer ranges.deinit(r.gpa);
++        try image.blockRanges(j.parts, r.keying.block, w.window, w.k, &ranges, r.gpa);
++        const bytes = try copied(r, e, ranges.items);
++        return .{ .kind = .block, .name = w.name, .bytes = bytes, .trailer = .{ .kind = @backingInt(file.Kind.block), .payload = 0, .payload_hash = 0, .name = w.name, .block = r.keying.block } };
++    }
++    if (j.own_i < j.own.len) {
++        var pieces: std.ArrayList(image.Range) = .empty;
++        defer pieces.deinit(r.gpa);
++        var n: u64 = 0;
++        while (j.own_i < j.own.len and n < sync.piece) {
++            const g = j.own[j.own_i];
++            const take = @min(g.len - j.own_off, sync.piece - n);
++            try pieces.append(r.gpa, .{ .off = g.off + j.own_off, .len = take });
++            n += take;
++            j.own_off += take;
++            if (j.own_off == g.len) {
++                j.own_i += 1;
++                j.own_off = 0;
++            }
++        }
++        return .{ .kind = .piece, .name = j.name, .bytes = try copied(r, e, pieces.items) };
++    }
++    release(c);
++    return .{ .kind = .state, .name = j.name, .trailer = .{ .kind = @backingInt(file.Kind.state), .payload = 0, .payload_hash = 0, .name = j.name, .at = c.at, .block = r.keying.block, .flags = @intFromBool(c.shared) }, .meta = &c.meta };
++}
++
++/// `ranges` of the state's image, copied out into new host memory.
++fn copied(r: *Rows, e: *pc.Entry, ranges: []const image.Range) ![]u8 {
++    const out = try io.allocator.alloc(u8, @intCast(image.total(ranges)));
++    errdefer io.allocator.free(out);
++    try r.img.gather(r.family.ptr, e.saved, ranges, out);
++    return out;
++}
++
++fn release(c: *Current) void {
++    if (c.released) return;
++    c.released = true;
++    c.handoff.release.call(c.handoff.release.ctx, c.handoff.entry);
++}
++
++/// Ops the writer finished, oldest first: blocks indexed, the state published at its end; a failure gives it up.
++fn reap(r: *Rows, b: *Behind) bool {
++    var did = false;
++    while (b.pipe.finished()) |op| {
++        did = true;
++        const c = b.current.?;
++        if (op.bytes.len > 0) io.allocator.free(op.bytes);
++        b.pipe.reaped += 1;
++        c.out -= 1;
++        if (op.failure) |err| {
++            if (c.failure == null) c.failure = err;
++        } else switch (op.kind) {
++            // a block on disk is indexed even when its state fails: collection deletes it then, as any unnamed block
++            .block => {
++                r.blocks.put(r.gpa, chain.stem(op.name), .{ .bytes = op.written }) catch |err| {
++                    if (c.failure == null) c.failure = err;
++                };
++                r.spent(op.written);
++                c.job.blocks += 1;
++            },
++            .state => if (c.failure == null) publish(r, c, op.written) catch |err| {
++                c.failure = err;
++            },
++            .piece, .abort => {},
++        }
++        if (c.pushed_end and c.out == 0) finish(r, b, c);
++    }
++    return did;
++}
++
++fn publish(r: *Rows, c: *Current, bytes: u64) !void {
++    const j = c.job;
++    var s: rows_store.State = .{ .name = j.name, .at = c.at, .tokens = c.tokens, .spans = c.spans, .starts = j.starts, .own = bytes, .rows = 0, .used = 0, .shared = c.shared };
++    for (j.wants) |w| s.rows += w.bytes;
++    try r.states.append(r.gpa, s);
++    r.spent(bytes);
++    c.tokens = &.{};
++    c.spans = &.{};
++    j.starts = &.{};
++    r.ref(j.wants, 1);
++    r.touch(r.states.items.len - 1);
++    r.counts.writes += 1;
++    const ms = @as(f64, @floatFromInt(io.nowNs() - j.began)) / 1e6;
++    if (!@import("builtin").is_test) std.log.info("imprint: {d} evicted tokens on disk, written behind: {d} new blocks and its own {d} MiB ({d} MiB this state, {d} MiB of rows it shares) in {d:.0} ms", .{ c.at, j.blocks, bytes >> 20, j.bytes >> 20, s.rows >> 20, ms });
++}
++
++fn finish(r: *Rows, b: *Behind, c: *Current) void {
++    if (c.failure) |err| if (err != error.Cancelled) {
++        r.counts.failed += 1;
++        pc.note("imprint: writing {d} evicted tokens failed ({s}); they are not on disk", .{ c.at, @errorName(err) });
++    };
++    release(c);
++    sync.discard(r, c.job, if (c.failure) |err| err == error.Cancelled else true); // a failed write backs the floor off
++    r.gpa.free(c.tokens);
++    r.gpa.free(c.spans);
++    r.gpa.destroy(c);
++    b.current = null;
++    b.ended += 1;
++    r.collect();
++}
+diff --git a/zig/src/core/rows_behind_test.zig b/zig/src/core/rows_behind_test.zig
+new file mode 100644
+index 000000000..197240002
+--- /dev/null
++++ b/zig/src/core/rows_behind_test.zig
+@@ -0,0 +1,132 @@
++//! TENSORFOLD_ROWS_ASYNC=1's writer: an evicted state handed over returns at once, is written between pumps, read back
++//! equal, sealed under a key, and given up whole (no `.part` file, its memory released) on a failure or a close.
++const std = @import("std");
++const platform = @import("sys");
++const pc = @import("prompt_cache.zig");
++const rows = @import("rows_store.zig");
++const behind = rows.behind;
++const Fake = @import("rows_fake.zig").Fake;
++const rmTree = @import("prompt_imprint_test.zig").rmTree;
++const testing = std.testing;
++
++fn root(buf: []u8, tag: []const u8) []const u8 {
++    return std.fmt.bufPrint(buf, "/tmp/tf-behind-{s}-{d}", .{ tag, platform.c.getpid() }) catch unreachable;
++}
++
++/// An evicted state as a store hands it over: its own entry and snapshot, released once.
++const Handed = struct {
++    f: *Fake,
++    entry: pc.Entry,
++    released: usize = 0,
++
++    fn make(f: *Fake, p: []const u32, at: u32) !*Handed {
++        f.prompt = p;
++        f.at = at;
++        const saved = try f.snapshots().vtable.save(f, null, at);
++        const h = try f.gpa.create(Handed);
++        h.* = .{ .f = f, .entry = .{ .tokens = try f.gpa.dupe(u32, p[0 .. at + 1]), .at = at, .saved = saved, .bytes = 0, .born = at, .used = 0, .last = &.{} } };
++        return h;
++    }
++
++    fn handoff(h: *Handed) behind.Handoff {
++        return .{ .entry = &h.entry, .release = .{ .ctx = h, .call = release } };
++    }
++
++    fn release(ctx: *anyopaque, e: *pc.Entry) void {
++        const h: *Handed = @ptrCast(@alignCast(ctx));
++        std.debug.assert(e == &h.entry);
++        h.released += 1;
++        h.f.snapshots().vtable.drop(h.f, e.saved);
++        h.f.gpa.free(e.tokens);
++    }
++};
++
++fn partFiles(dir: [:0]const u8) usize {
++    const d = platform.c.opendir(dir) orelse return 0;
++    defer _ = platform.c.closedir(d);
++    var n: usize = 0;
++    while (platform.c.readdir(d)) |ent| n += @intFromBool(std.mem.endsWith(u8, std.mem.sliceTo(&ent.name, 0), ".part"));
++    return n;
++}
++
++fn fill(out: []u32) void {
++    for (out, 0..) |*t, i| t.* = @intCast(7000 + i * 13 % 4001);
++}
++
++test "rows behind: a handed state returns at once, is written between pumps, and reads back as it was kept" {
++    const gpa = testing.allocator;
++    var buf: [128]u8 = undefined;
++    const dir = root(&buf, "write");
++    defer rmTree(dir);
++    for ([_]?rows.seal.Key{ null, @splat(0x5a) }) |key| {
++        var f: Fake = .{ .gpa = gpa };
++        const r = try rows.Rows.open(gpa, f.snapshots(), .{ .sync_writes = true, .root = dir, .identity = 3, .cap = 1 << 34, .floor = 0, .daily = 1 << 40, .lookahead = 1, .spill = .evicted, .key = key });
++        defer r.deinit();
++        try behind.open(r);
++        var p: [900]u32 = undefined;
++        fill(&p);
++        const h = try Handed.make(&f, &p, 700);
++        defer gpa.destroy(h);
++        behind.hand(r, h.handoff());
++        try testing.expectEqual(@as(usize, 0), r.states.items.len); // nothing written by the eviction itself
++        try testing.expectEqual(@as(usize, 0), h.released);
++        try testing.expect(r.behind.?.busy());
++        _ = behind.pump(r); // one turn copies out as many pieces as the writer holds, no more
++        try testing.expect(f.gathered <= behind.depth);
++        try testing.expect(behind.settle(r, &p)); // a lookup of the same conversation waits for it
++        try testing.expect(!behind.settle(r, &p)); // and then has nothing to wait for
++        try testing.expectEqual(@as(usize, 1), h.released);
++        try testing.expectEqual(@as(usize, 1), r.states.items.len);
++        try testing.expectEqual(@as(u64, 1), r.counts.writes);
++        try testing.expectEqual(@as(usize, 0), partFiles(r.dir));
++        const back = try rows.read.read(r, 0);
++        defer f.snapshots().vtable.drop(&f, back);
++        const want = try gpa.alloc(u8, f.snapshots().vtable.bytes(&f, 700));
++        defer gpa.free(want);
++        f.build(700, want);
++        try testing.expectEqualSlices(u8, want, @as(*@import("rows_fake.zig").Kept, @ptrCast(@alignCast(back))).img);
++        var name: [1200]u8 = undefined;
++        const st = try rows.file.path(&name, r.dir, &rows.chain.hex(r.states.items[0].name), ".st", false);
++        if (key != null) try testing.expectError(error.RowsKey, rows.file.open(st, .state, null, null)); // sealed
++        _ = r.forgetAll();
++        try testing.expectEqual(@as(usize, 1), f.live); // only the read-back state lives
++    }
++}
++
++test "rows behind: a copy that fails, a close mid-write and a forget leave no part file and release every state once" {
++    const gpa = testing.allocator;
++    var buf: [128]u8 = undefined;
++    const dir = root(&buf, "fail");
++    defer rmTree(dir);
++    var f: Fake = .{ .gpa = gpa };
++    const r = try rows.Rows.open(gpa, f.snapshots(), .{ .sync_writes = true, .root = dir, .identity = 4, .cap = 1 << 34, .floor = 0, .daily = 1 << 40, .lookahead = 1, .spill = .evicted });
++    defer r.deinit();
++    try behind.open(r);
++    var p: [900]u32 = undefined;
++    fill(&p);
++    // the second copy out fails: the state is given up, its blocks written so far kept, nothing published
++    f.gathers = 1;
++    const bad = try Handed.make(&f, &p, 700);
++    defer gpa.destroy(bad);
++    behind.hand(r, bad.handoff());
++    behind.drain(r, rows.write.nowNs() + 10 * std.time.ns_per_s);
++    try testing.expectEqual(@as(usize, 1), bad.released);
++    try testing.expectEqual(@as(usize, 0), r.states.items.len);
++    try testing.expectEqual(@as(u64, 1), r.counts.failed);
++    try testing.expectEqual(@as(usize, 0), partFiles(r.dir));
++    f.gathers = null;
++    // two states waiting, the writer closed before either is written: both released unwritten
++    const one = try Handed.make(&f, &p, 600);
++    defer gpa.destroy(one);
++    const two = try Handed.make(&f, &p, 800);
++    defer gpa.destroy(two);
++    behind.hand(r, one.handoff());
++    behind.hand(r, two.handoff());
++    _ = behind.pump(r);
++    behind.close(r);
++    try testing.expectEqual(@as(usize, 1), one.released);
++    try testing.expectEqual(@as(usize, 1), two.released);
++    try testing.expectEqual(@as(usize, 0), partFiles(r.dir));
++    try testing.expectEqual(@as(usize, 0), f.live);
++    try testing.expect(r.behind == null);
++}
+diff --git a/zig/src/core/rows_store.zig b/zig/src/core/rows_store.zig
+index 6ad8aa5a9..29ffe5561 100644
+--- a/zig/src/core/rows_store.zig
++++ b/zig/src/core/rows_store.zig
+@@ -9,6 +9,7 @@ pub const file = @import("rows_file.zig");
+ pub const write = @import("rows_write.zig");
+ pub const read = @import("rows_read.zig");
+ pub const seal = @import("rows_seal.zig");
++pub const behind = @import("rows_behind.zig");
+ const dirs = @import("lanes").learned_dirs;
+ const Admission = @import("lanes").learned_disk.Admission;
+ const Allocator = std.mem.Allocator;
+@@ -134,6 +135,7 @@ pub const Rows = struct {
+     failures: write.Failures = .{},
+     fetch: ?*@import("rows_prefetch.zig").Prefetch = null, // states read ahead for queued requests (a lane host's)
+     key: ?seal.Key = null, // every file is sealed under it, and the directory is keyed by its fingerprint
++    behind: ?*behind.Behind = null, // TENSORFOLD_ROWS_ASYNC=1: evicted states written behind (rows_behind.zig)
+ 
+     /// The store under `o.root` for `o.identity` (made 0700 when missing); its files are read, unreferenced blocks go.
+     pub fn open(gpa: Allocator, family: pc.Snapshots, o: Options) !*Rows {
+@@ -172,6 +174,7 @@ pub const Rows = struct {
+     }
+ 
+     pub fn deinit(r: *Rows) void {
++        behind.close(r);
+         write.stop(r, write.nowNs());
+         if (r.fetch) |f| f.destroy();
+         if (r.job) |j| write.abort(r, j);
+@@ -421,6 +424,7 @@ pub const Rows = struct {
+     pub fn forgetAll(r: *Rows) u64 {
+         write.fence(r);
+         if (r.job) |j| write.abort(r, j);
++        behind.abort(r);
+         for (r.queue.items) |q| r.gpa.free(q.starts);
+         r.queue.clearRetainingCapacity();
+         const before = r.held();
+diff --git a/zig/src/core/rows_write.zig b/zig/src/core/rows_write.zig
+index 3c3e2be68..c7a4ffd50 100644
+--- a/zig/src/core/rows_write.zig
++++ b/zig/src/core/rows_write.zig
+@@ -34,15 +34,20 @@ pub fn imageNoted(s: *const pc.Store, tokens: []const u32) bool {
+ }
+ 
+ pub fn queued(r: *Rows, e: *pc.Entry, starts: []const u32) void {
+-    if (r.stopped) return;
++    if (!worth(r, e)) return;
++    sync.queued(r, e, starts);
++    if (r.img.transient) |mutable| if (mutable(r.family.ptr, e.saved)) preserve(r, e, true);
++}
++
++/// Whether `e` may go to disk at all: the store is open, it holds no image, and it is not too short to pay for its write.
++pub fn worth(r: *const Rows, e: *pc.Entry) bool {
++    if (r.stopped) return false;
+     if (e.image_frame != 0 or e.images.len != 0 or !@import("cache_images.zig").diskSafe(e.tokens)) {
+         if (!e.image_noted) pc.note("imprint: {d} tokens kept RAM-only (ImageConversation); image states are not written to disk", .{e.at});
+         e.image_noted = true;
+-        return;
++        return false;
+     }
+-    if (e.at < r.min_tokens) return;
+-    sync.queued(r, e, starts);
+-    if (r.img.transient) |mutable| if (mutable(r.family.ptr, e.saved)) preserve(r, e, true);
++    return e.at >= r.min_tokens;
+ }
+ 
+ /// Eviction removes only a save still queued (staged work owns no entry); one that waited for room counts as skipped.
+@@ -113,6 +118,7 @@ fn preserve(r: *Rows, e: *pc.Entry, borrowed: bool) void {
+ }
+ 
+ pub fn wanted(r: *const Rows, n: chain.Stem) bool {
++    if (store.behind.wanted(r, n)) return true;
+     if (r.sync_writes) return sync.wanted(r, n);
+     return if (r.worker) |w| w.wanted(n) else false;
+ }
+diff --git a/zig/src/core/rows_write_sync.zig b/zig/src/core/rows_write_sync.zig
+index c8d26d74b..79fbfc521 100644
+--- a/zig/src/core/rows_write_sync.zig
++++ b/zig/src/core/rows_write_sync.zig
+@@ -11,7 +11,7 @@ const Name = chain.Name;
+ const Span = @import("cache_modes.zig").Span;
+ 
+ /// A state's own file goes out in pieces of this many bytes, so a request waits for one piece at most.
+-const piece: u64 = 16 << 20;
++pub const piece: u64 = 16 << 20;
+ 
+ /// One whole block a state names: its name, group (window), index and file bytes.
+ pub const Want = struct { name: Name, window: u32, k: u32, bytes: u64 };
+@@ -176,7 +176,7 @@ pub fn prepare(r: *Rows, q: Queued) !?*Job {
+ }
+ 
+ /// The job's new bytes checked against today's budget, the cap (evicting by value) and the free-disk floor.
+-fn admit(r: *Rows, j: *Job) !void {
++pub fn admit(r: *Rows, j: *Job) !void {
+     const e = j.entry;
+     for (j.wants) |w| if (!r.blocks.contains(chain.stem(w.name))) {
+         j.bytes += w.bytes;
+@@ -277,11 +277,16 @@ fn end(r: *Rows, j: *Job, disk_ok: bool) void {
+ }
+ 
+ fn finishJob(r: *Rows, j: *Job, ok: bool) void {
++    r.job = null;
++    discard(r, j, ok);
++}
++
++/// A job's reservation back (`ok` false backs the free-disk floor's admission off) and its memory freed.
++pub fn discard(r: *Rows, j: *Job, ok: bool) void {
+     if (j.reserved) r.admission.finish(r.dir, j.bytes, ok);
+     r.gpa.free(j.starts);
+     r.gpa.free(j.parts);
+     r.gpa.free(j.wants);
+     r.gpa.free(j.own);
+-    r.job = null;
+     r.gpa.destroy(j);
+ }
+diff --git a/zig/src/families/flashnext/cuda_kv_lanes.zig b/zig/src/families/flashnext/cuda_kv_lanes.zig
+index be0f1e216..c48418c91 100644
+--- a/zig/src/families/flashnext/cuda_kv_lanes.zig
++++ b/zig/src/families/flashnext/cuda_kv_lanes.zig
+@@ -246,10 +246,12 @@ pub const Pool = struct {
+     pub fn open(p: *Pool, cap: usize) !prompt.Seq {
+         const x, const n = try p.idleLane(cap);
+         const k = p.layout.runPages();
++        const t0 = now();
+         try p.pool.promise(&x.lease, n + k);
+         errdefer p.pool.finish(&x.lease);
+         // the run first: pages fill from the bottom, runs from the top; a fragmented pool waits (LaneMemory)
+         const run = p.pool.claimRun(&x.lease, k) orelse return error.LaneMemory;
++        reclaimed(t0, n, k);
+         errdefer p.pool.releaseRun(run, k);
+         errdefer cuda.completion.drain(p.e.driver, p.e.stream.*, "flashnext: a failed lane open did not drain");
+         var up: Upload = .{ .p = p, .table = x.seq.paged.?.table };
+@@ -264,9 +266,11 @@ pub const Pool = struct {
+     pub fn openRun(p: *Pool, cap: usize) !prompt.Seq {
+         const x, _ = try p.idleLane(cap);
+         const k = p.layout.runPages();
++        const t0 = now();
+         try p.pool.promise(&x.lease, k);
+         errdefer p.pool.finish(&x.lease);
+         const run = p.pool.claimRun(&x.lease, k) orelse return error.LaneMemory;
++        reclaimed(t0, 0, k);
+         errdefer p.pool.releaseRun(run, k);
+         errdefer cuda.completion.drain(p.e.driver, p.e.stream.*, "flashnext: a failed lane open did not drain");
+         try p.ready(x, run, cap);
+@@ -419,6 +423,20 @@ pub const Pool = struct {
+     };
+ };
+ 
++fn now() i128 {
++    var t: std.c.timespec = undefined;
++    _ = std.c.clock_gettime(.MONOTONIC, &t);
++    return @as(i128, t.sec) * std.time.ns_per_s + t.nsec;
++}
++
++/// A lane open's promise and run claim, the shared store's evictions among them, past 20 ms: one line once it returns,
++/// so a stall in an eviction's disk write shows where it was.
++fn reclaimed(t0: i128, n: usize, k: usize) void {
++    const ms = @divTrunc(now() - t0, std.time.ns_per_ms);
++    if (ms < 20 or @import("builtin").is_test) return;
++    std.log.info("flashnext: a lane open took {d} ms for {d} pages and a run of {d}, the shared store's evictions among them", .{ ms, n, k });
++}
++
+ test "TF_FLASHNEXT_KV_PAGES: unset, empty or whitespace-only text reads as no pages; every valid size unchanged" {
+     if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+     const t = std.testing;
+diff --git a/zig/src/native/cuda_prompt_pages.zig b/zig/src/native/cuda_prompt_pages.zig
+index a631d1efc..36cc8f2b6 100644
+--- a/zig/src/native/cuda_prompt_pages.zig
++++ b/zig/src/native/cuda_prompt_pages.zig
+@@ -72,8 +72,11 @@ pub const Adapter = struct {
+         x.detach(x.target);
+         x.pool.leaveReclaim(x);
+         if (x.disk) |r| {
++            const deadline = rows.write.nowNs() + 30 * std.time.ns_per_s;
++            rows.behind.drain(r, deadline); // what is written behind first; the tree's states then, now
++            rows.behind.close(r);
+             if (r.spill != .off) x.store.tree.spillAll();
+-            rows.write.stop(r, rows.write.nowNs() + 30 * std.time.ns_per_s);
++            rows.write.stop(r, deadline);
+         }
+         x.store.deinit();
+         if (x.disk) |r| r.deinit();
+@@ -84,6 +87,8 @@ pub const Adapter = struct {
+     /// the tree evicts written before its pages go, and a lookup reaching past what RAM holds read back.
+     pub fn attachDisk(x: *Adapter, comptime F: type, o: rows.Options, prefill_rate: f64) !void {
+         const r = try rows.Rows.open(x.gpa, .{ .ptr = x.target, .vtable = &F.share_disk.vtable }, o);
++        errdefer r.deinit();
++        if (rows.behind.fromEnv()) try rows.behind.open(r); // TENSORFOLD_ROWS_ASYNC=1
+         r.prefill_rate = prefill_rate;
+         x.disk = r;
+         x.store.disk = r;
+@@ -91,15 +96,63 @@ pub const Adapter = struct {
+         x.store.recall = .{ .ctx = x, .call = recall };
+     }
+ 
+-    /// A state leaving the tree written to disk now, its rows read from the pages it still holds.
+-    fn spill(ctx: *anyopaque, tokens: []const u32, at: u32, saved: pc.Saved, pages: []const u32) void {
++    /// A state leaving the tree written to disk, its rows read from the pages it still holds: now, or (written behind,
++    /// TENSORFOLD_ROWS_ASYNC=1) between rounds while the pages and the snapshot stay held for it. True: taken.
++    fn spill(ctx: *anyopaque, tokens: []const u32, at: u32, saved: pc.Saved, pages: []const u32, leaving: bool) bool {
+         const x = of(ctx);
+-        const r = x.disk orelse return;
++        const r = x.disk orelse return false;
++        if (leaving and r.behind != null) if (Held.make(x, tokens, at, saved, pages)) |b| {
++            rows.behind.hand(r, .{ .entry = &b.entry, .release = .{ .ctx = x, .call = Held.release } });
++            return true;
++        };
+         var state: hooks.PagedState = .{ .saved = saved, .pages = @constCast(pages) };
+         var e: pc.Entry = .{ .tokens = @constCast(tokens), .at = at, .saved = &state, .bytes = 0, .born = at, .used = 0, .last = &.{} };
+         rows.write.queued(r, &e, &.{});
+         rows.write.evicted(r, &e); // written (or staged) before it returns: the pages may go
+         rows.write.dropped(r, &e);
++        return false;
++    }
++
++    /// An evicted state the disk tier writes behind: its own copy of its tokens and page ids, a hold on each page, and
++    /// the snapshot the tree let go, until every byte is copied out.
++    const Held = struct {
++        entry: pc.Entry,
++        state: hooks.PagedState,
++
++        fn make(x: *Adapter, tokens: []const u32, at: u32, saved: pc.Saved, pages: []const u32) ?*Held {
++            const b = x.gpa.create(Held) catch return null;
++            const own = x.gpa.dupe(u32, tokens) catch {
++                x.gpa.destroy(b);
++                return null;
++            };
++            const ids = x.gpa.dupe(u32, pages) catch {
++                x.gpa.free(own);
++                x.gpa.destroy(b);
++                return null;
++            };
++            for (ids) |id| x.pool.retain(id); // not free, nor anyone's to evict, until it is copied out
++            b.* = .{ .state = .{ .saved = saved, .pages = ids }, .entry = .{ .tokens = own, .at = at, .saved = undefined, .bytes = 0, .born = at, .used = 0, .last = &.{} } };
++            b.entry.saved = &b.state;
++            return b;
++        }
++
++        /// Every byte copied out (or the write given up): its pages and its snapshot go back.
++        fn release(ctx: *anyopaque, e: *pc.Entry) void {
++            const x = of(ctx);
++            const b: *Held = @fieldParentPtr("entry", e);
++            for (b.state.pages) |id| x.pool.release(id);
++            x.store.tree.family.vtable.drop(x.store.tree.family.ptr, b.state.saved);
++            x.gpa.free(b.state.pages);
++            x.gpa.free(b.entry.tokens);
++            x.gpa.destroy(b);
++        }
++    };
++
++    /// The tree evicts for `want` free pages, unless a state written behind still holds pages: those come back once it
++    /// is copied out, and evicting meanwhile would hand the writer every state the tree holds.
++    fn evicts(x: *Adapter, want: usize) bool {
++        if (x.disk) |r| if (r.behind) |b| if (b.holds()) return false;
++        return x.store.reclaim(want);
+     }
+ 
+     /// The disk state the store chooses for `prompt` past `have` (diskChoice), read into pages made free first (so
+@@ -108,11 +161,13 @@ pub const Adapter = struct {
+         const x = of(ctx);
+         const r = x.disk orelse return null;
+         rows.write.reap(r);
++        _ = rows.behind.settle(r, prompt); // a state it would read back, still being written: written first
+         const best = x.store.diskChoice(.of(prompt), have) orelse return null;
+         const name = r.states.items[best].name;
+         const at = r.states.items[best].at;
+-        if (!x.store.reclaim(at / x.store.rules.page)) return null;
++        if (!x.evicts(at / x.store.rules.page)) return null;
+         const i = r.find(name) orelse return null; // the room it made spilled past the disk's cap and took it
++        if (!@import("builtin").is_test) std.log.info("prompt cache: reading {d} tokens back from disk", .{at}); // a stall shows here
+         const saved = rows.read.read(r, i) catch |err| {
+             if (!@import("builtin").is_test) std.log.warn("prompt cache: disk restore of {d} tokens failed ({s}); prefilling them", .{ at, @errorName(err) });
+             return null;
+@@ -133,11 +188,14 @@ pub const Adapter = struct {
+     }
+ 
+     fn reclaim(ctx: *anyopaque, want: usize) bool {
+-        return of(ctx).store.reclaim(want);
++        return of(ctx).evicts(want);
+     }
+ 
++    /// As `evicts`: while a state written behind holds pages, no page counts as one eviction frees.
+     fn frees(ctx: *anyopaque, out: []bool) void {
+-        of(ctx).store.frees(out);
++        const x = of(ctx);
++        if (x.disk) |r| if (r.behind) |b| if (b.holds()) return;
++        x.store.frees(out);
+     }
+ 
+     fn begin(ctx: *anyopaque, q: hooks.Query, history_len: u32, shared: []const u32, owner: *anyopaque, adopt: *std.ArrayList(u32)) anyerror!hooks.Plan {
+@@ -411,3 +469,56 @@ test "TF_KV_SHARE's disk tier: a state the tree evicts is written, its pages go,
+     x.close();
+     try testing.expect(f.pool.idle() and f.pool.available() == 8);
+ }
++
++test "TF_KV_SHARE's disk tier written behind: the eviction returns at once, its pages held and never counted free, a lookup waits for the write" {
++    const a = testing.allocator;
++    var f: Paged = .{ .pool = try kv.Pool.init(a, 8, 256 * Paged.row) };
++    defer f.pool.deinit();
++    const x = (try Adapter.open(Paged, a, &f, 256, 4)).?;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
++    defer a.free(root);
++    const p = f.prompts.?;
++    try x.attachDisk(Paged, .{ .root = root, .identity = 7, .cap = 1 << 30, .floor = 0, .daily = 1 << 30, .spill = .evicted, .sync_writes = true }, 0);
++    try rows.behind.open(x.disk.?); // TENSORFOLD_ROWS_ASYNC=1
++    const r = x.disk.?;
++    var prompt: [520]u32 = undefined;
++    for (&prompt, 0..) |*tk, i| tk.* = @intCast(1000 + i);
++    var lease: kv.Lease = .{};
++    try f.pool.promise(&lease, 2);
++    try f.pool.cover(&lease, 2, null);
++    for (lease.ids.items, 0..) |id, k| for (&f.mem[id], 0..) |*b, i| {
++        b.* = @truncate(i * 31 + k * 5 + 3);
++    };
++    const before = f.mem;
++    const ids = [2]u32{ lease.ids.items[0], lease.ids.items[1] };
++    var path: [2]u32 = undefined;
++    var owner: u8 = 0;
++    try testing.expectEqual(@as(usize, 2), p.keep(.of(&prompt), 512, &owner, lease.ids.items, &path));
++    f.pool.finish(&lease);
++    try testing.expectEqual(@as(usize, 2), f.pool.reclaimable());
++    // evicted: handed to the writer, nothing written yet, its pages held for it and no page counted as eviction's
++    try testing.expect(x.store.tree.evictLeaf());
++    try testing.expectEqual(@as(usize, 0), r.states.items.len);
++    try testing.expectEqual(@as(usize, 6), f.pool.available());
++    try testing.expectEqual(@as(usize, 0), f.pool.reclaimable());
++    try testing.expect(!f.pool.fits(7));
++    var later: kv.Lease = .{};
++    try testing.expectError(error.LaneMemory, f.pool.promise(&later, 7)); // refused, as fits said: it waits
++    // a lookup of the same conversation waits for the write, then reads it back into pages it holds
++    var adopt: std.ArrayList(u32) = .empty;
++    defer adopt.deinit(a);
++    const plan = try p.begin(.of(&prompt), 520, &.{}, &owner, &adopt);
++    try testing.expectEqual(@as(usize, 1), r.states.items.len);
++    try testing.expectEqual(@as(u32, 512), plan.from);
++    for (adopt.items, ids) |id, old| try testing.expectEqualSlices(u8, &before[old], &f.mem[id]);
++    for (adopt.items) |id| f.pool.release(id);
++    p.free(plan.marks);
++    try testing.expect(!r.behind.?.busy());
++    // a second eviction left in flight: closing writes it, then gives every page back
++    try testing.expect(x.store.tree.evictLeaf());
++    try testing.expect(r.behind.?.busy());
++    x.close();
++    try testing.expect(f.pool.idle() and f.pool.available() == 8);
++}
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index d6e540951..dc129e92c 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -109,6 +109,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TENSORFOLD_UNIFIED_HOST_COUNTS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (an integrated GPU on Linux: 1 counts /proc/meminfo, 0 the CUDA pool)" },
+     .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TENSORFOLD_ROWS_RETURNING", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TENSORFOLD_ROWS_ASYNC", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TENSORFOLD_ROWS_KEY_FILE", .scope = .cuda, .kind = .path, .forms = "a path without control characters to a file holding a 256-bit key: 32 raw bytes or 64 hex digits" },
+     .{ .name = "TF_ROCE_GID_INDEX", .scope = .cuda, .kind = .u32, .forms = "a whole GID index from 0 to 2147483647" },
+     .{ .name = "TF_QWEN35_CHUNK_SOLO", .scope = .cuda, .kind = .size, .forms = "a solo prompt pass's rows, 4096 (off) or 8192" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 77c321dc1..5dc858d2c 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -180,8 +180,8 @@ test "environment: word switches take 0 and 1 and the word forms in any case; ex
+     try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_KV_SPLIT", "true"));
+ }
+ 
+-test "environment: the keep-others, partial and rows-returning switches are exact 0 or 1, checked when the CUDA backend starts" {
+-    for ([_][:0]const u8{ "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", "TENSORFOLD_PROMPT_CACHE_PARTIAL", "TENSORFOLD_ROWS_RETURNING" }) |name| {
++test "environment: the keep-others, partial, rows-returning and rows-async switches are exact 0 or 1, checked when the CUDA backend starts" {
++    for ([_][:0]const u8{ "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", "TENSORFOLD_PROMPT_CACHE_PARTIAL", "TENSORFOLD_ROWS_RETURNING", "TENSORFOLD_ROWS_ASYNC" }) |name| {
+         for ([_][]const u8{ "true", "on", "yes", "01", " 1", "1 ", "2" }) |raw| {
+             try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
+             const why = (try e.refusal(a, Env{ .name = name, .raw = raw }, .{ .cuda = true })).?;
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index 3c8b09418..940ed453c 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -106,6 +106,8 @@ pub const valid = [_]Case{
+     .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .raw = "0", .n = 0 },
+     .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .raw = "1", .n = 1 },
+     .{ .name = "TENSORFOLD_ROWS_RETURNING", .raw = "1", .n = 1 },
++    .{ .name = "TENSORFOLD_ROWS_ASYNC", .raw = "0", .n = 0 },
++    .{ .name = "TENSORFOLD_ROWS_ASYNC", .raw = "1", .n = 1 },
+     .{ .name = "TENSORFOLD_ROWS_KEY_FILE", .raw = "/etc/tensorfold/rows.key", .n = 0 },
+     .{ .name = "TF_PROMPT_INTERMEDIATE", .raw = "0", .n = 0 },
+     .{ .name = "TF_PROMPT_INTERMEDIATE", .raw = "1", .n = 1 },

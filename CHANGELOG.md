@@ -1,9 +1,27 @@
 # Changelog
 
 Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.3.7-b336654`, built by
-`scripts/prepare.sh` from TensorFold v1.3.7 (`b3366549`) plus `patches/`: MiaAI-Lab's 0002 to 0005 and the lab's 0006 to 0020.
+`scripts/prepare.sh` from TensorFold v1.3.7 (`b3366549`) plus `patches/`: MiaAI-Lab's 0002 to 0005 and the lab's 0006 to 0028.
 
 ## Unreleased
+
+**2026-11-29: write-behind, compression, turns and an exact prefill tile (`0021` to `0028`).** All new settings are off by
+default; replies are the same with each of them on. Measured on one DGX Spark:
+- `0021`: admission and eviction count the same pool pages, so a request is never admitted and then refused for memory.
+- `0022`, `0025`: `TENSORFOLD_ROWS_ASYNC=1` writes an evicted state behind the decoding streams instead of pausing every
+  stream for 1 to 3 s. A 45K-token state went out while serving went on; a conversation that came back during its write
+  waited 166 ms, then read its 45,568 tokens back. The swarm comparison stays 27 of 27 identical.
+- `0023`: `TENSORFOLD_ROWS_COMPRESS=1` packs disk-tier files without loss, 1.43x smaller on bf16 rows, at 0.9 s per GiB
+  to pack and 2.3 s per GiB to unpack on one core. With `ROWS_KEY_FILE` as well, none of 180 files written held the
+  prompt's token ids, and the reply after reading back was the same.
+- `0024`: `TENSORFOLD_ROWS_RETURNING` now also applies with `TF_KV_SHARE=0`.
+- `0026`: `TENSORFOLD_PREEMPT_TURN=1024`. 30 requests at once on one 15K-token prompt, 3,072 tokens each, on 15 lanes:
+  the median wait for a first token fell from 166 s to 87 s and the longest from 367 s to 164 s, with all 30 replies
+  identical to a run without turns. 59 parks wrote 7.4 GiB; throughput was 6.5% lower (162 against 173 tok/s).
+- `0027`: `TF_FLASHNEXT_PROMPT_MX_EXACT=1` keeps the exact kernels' bits (checked on 397 million outputs) and prefilled
+  62,911 tokens at 2,244 tok/s against 2,160 with the exact kernels; the relaxed tile gives 2,361 but is not exact.
+- `0028`: a finished request gives its pages back in constant time each (25,003 pages took over a second before), the
+  disk tier reads a portable clock, and the server test goldens list the identities capability.
 
 **2026-11-29: TensorFold v1.3.7 (`b3366549`), with the patches replayed on it and two new ones (`0019`, `0020`).**
 - `0001` (NVIDIA's quantized vision tower) is gone: v1.3.7 ships the same decoder and tests. `0002` to `0018` are the

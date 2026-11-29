@@ -1,0 +1,695 @@
+diff --git a/docs/api.md b/docs/api.md
+index ef78bca27..b8386dbcd 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -1645,6 +1645,8 @@ same bytes. That comparison writer retains blocking I/O; the bounded disk wait u
+ With `TF_KV_SHARE`, `TENSORFOLD_ROWS_ASYNC=1` writes each evicted state behind instead: the engine copies it out a
+ block or 16 MiB at a time between rounds and a writer thread writes the pieces, so the streams decoding meanwhile do
+ not stop. The state's pages stay in use until its last piece is out, and a request that needs them waits for that.
++`TENSORFOLD_ROWS_COMPRESS=1` compresses each file without loss before it is encrypted, about 1.4 times smaller for
++cache rows; a read back then costs more CPU time than it saves disk time on a fast disk.
+ `TF_IMPRINT_VERIFY=1` reads threaded writes back against their owned staging before publication.
+ 
+ On CUDA, Nemotron, the Qwen3.5 hybrids, Flash Next, Gemma 4, Dory and Spark2.5 take `--spill-gib` and
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index e0fd9300f..ea37a5141 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -256,6 +256,7 @@ reports the setting's own value, does not count as logging.
+ | `TENSORFOLD_RESTORE_PREFETCH_GIB` | release, tool, test | other |
+ | `TENSORFOLD_RESTORE_PREFETCH_MS` | release, tool, test | other |
+ | `TENSORFOLD_ROWS_ASYNC` | release, tool, test | other |
++| `TENSORFOLD_ROWS_COMPRESS` | release, tool, test | other |
+ | `TENSORFOLD_ROWS_KEY_FILE` | release, tool, test | loads |
+ | `TENSORFOLD_ROWS_MIN_TOKENS` | release, tool, test | other |
+ | `TENSORFOLD_ROWS_RETURNING` | release, tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index b8b760e31..0147a5480 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -71,6 +71,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TENSORFOLD_PROMPT_CACHE_PARTIAL` | Exactly `0` or `1`, checked when the CUDA backend starts; default off ([profiles](profiles.md)) |
+ | `TENSORFOLD_ROWS_RETURNING` | Exactly `0` or `1`, checked when the CUDA backend starts; default off. `1`: `TF_KV_SHARE`'s disk tier writes only states of conversations that came back ([profiles](profiles.md)) |
+ | `TENSORFOLD_ROWS_ASYNC` | Exactly `0` or `1`, checked when the CUDA backend starts; default off. `1`: a state that `TF_KV_SHARE`'s store evicts is written to its disk tier behind the decoding streams, not before the eviction returns. Between rounds the engine copies a block or 16 MiB of the state into host memory, and a writer thread writes it, with at most four such pieces waiting. The state's pages stay in use until its last piece is copied out, so a request that needs them waits for that, and no other state is evicted meanwhile. A lookup that would read the state back waits until its file is whole. Off: the eviction writes the state before it returns, as before |
++| `TENSORFOLD_ROWS_COMPRESS` | Exactly `0` or `1`, checked when the CUDA backend starts; default off. `1`: the disk tier compresses each block and state file it writes, without loss. Every second byte of a row (a bf16 value's sign and exponent) is Huffman coded and the other bytes are stored as they are; with a key file, the compressed bytes are what is encrypted. Cache rows take about 1.4 times less disk space and daily write budget. Compressing costs about 1 second of one CPU core per GiB on the writer, and reading back costs about 2.3 seconds per GiB, which can be slower than reading the rows uncompressed from a fast disk. Files written either way are read either way |
+ | `TENSORFOLD_ROWS_KEY_FILE` | The path of a file that holds a 256-bit key, as 32 raw bytes or 64 hex digits. The prompt states written to disk are then encrypted with it ([API](api.md#conversations-on-disk)). When this is unset or empty, the files are written as before. If the file cannot be read or holds no key in either form, the disk store does not open; the message names this setting but never shows the path or what the file holds |
+ | `TENSORFOLD_DECISION_IDS` | `id=base` entries: decision-only model ids scored through their base model or identity ([api](api.md#decisions)) |
+ | `TENSORFOLD_DECISION_ROWS` | Prompt rows a round decision scores feed while other streams decode; a whole number, default 256 |
+diff --git a/zig/src/core/rows_all_test.zig b/zig/src/core/rows_all_test.zig
+index 031f45017..806b826ca 100644
+--- a/zig/src/core/rows_all_test.zig
++++ b/zig/src/core/rows_all_test.zig
+@@ -12,6 +12,8 @@ test {
+     _ = @import("rows_borrowed_test.zig");
+     _ = @import("rows_async_test.zig");
+     _ = @import("rows_behind_test.zig");
++    _ = @import("rows_pack.zig");
++    _ = @import("rows_compress_test.zig");
+     _ = @import("rows_close_test.zig");
+     _ = @import("rows_stage_test.zig");
+     _ = @import("rows_select_test.zig");
+diff --git a/zig/src/core/rows_behind.zig b/zig/src/core/rows_behind.zig
+index 6d6f0dd21..729a2cfb3 100644
+--- a/zig/src/core/rows_behind.zig
++++ b/zig/src/core/rows_behind.zig
+@@ -52,6 +52,7 @@ const Pipe = struct {
+     stopped: std.atomic.Value(bool) = .init(false),
+     dir: [:0]u8,
+     key: ?seal.Key,
++    compress: bool,
+     file_io: file.IO,
+     state: ?file.Writer = null, // the thread's alone: the state file being written
+     poisoned: bool = false, // the thread's alone: an op of this state failed, so its file is never finished
+@@ -104,6 +105,7 @@ const Pipe = struct {
+                 var w = try file.Writer.open(p.dir, &chain.hex(op.name), ".blk", p.key);
+                 errdefer w.abort();
+                 w.io = p.file_io;
++                if (p.compress) try w.compress();
+                 try w.append(op.bytes);
+                 op.written = try w.finish(op.trailer, &.{}, false);
+             },
+@@ -118,6 +120,7 @@ const Pipe = struct {
+         if (p.state == null) {
+             p.state = try file.Writer.open(p.dir, &chain.hex(name), ".st", p.key);
+             p.state.?.io = p.file_io;
++            if (p.compress) try p.state.?.compress(); // a failure poisons the state, which aborts the writer
+         }
+         return &p.state.?;
+     }
+@@ -164,7 +167,7 @@ pub fn open(r: *Rows) !void {
+     errdefer r.gpa.destroy(b);
+     const p = try r.gpa.create(Pipe);
+     errdefer r.gpa.destroy(p);
+-    p.* = .{ .dir = try r.gpa.dupeSentinel(u8, r.dir, 0), .key = r.key, .file_io = r.file_io };
++    p.* = .{ .dir = try r.gpa.dupeSentinel(u8, r.dir, 0), .key = r.key, .compress = r.compress, .file_io = r.file_io };
+     errdefer r.gpa.free(p.dir);
+     p.thread = try std.Thread.spawn(.{}, Pipe.run, .{p});
+     b.* = .{ .pipe = p };
+diff --git a/zig/src/core/rows_compress_test.zig b/zig/src/core/rows_compress_test.zig
+new file mode 100644
+index 000000000..4d10596c1
+--- /dev/null
++++ b/zig/src/core/rows_compress_test.zig
+@@ -0,0 +1,90 @@
++//! TENSORFOLD_ROWS_COMPRESS=1: a state written packed by any of the three writers reads back as it was kept, sealed or
++//! not, and a store that packs still reads the plain files written before.
++const std = @import("std");
++const platform = @import("sys");
++const pc = @import("prompt_cache.zig");
++const rows = @import("rows_store.zig");
++const fake = @import("rows_fake.zig");
++const Fake = fake.Fake;
++const rmTree = @import("prompt_imprint_test.zig").rmTree;
++const testing = std.testing;
++
++const Writer = enum { sync, threaded, behind };
++
++/// A state of `at` tokens of `p` written by `how`, as an eviction writes it.
++fn write(r: *rows.Rows, f: *Fake, p: []const u32, at: u32, how: Writer) !void {
++    f.prompt = p;
++    f.at = at;
++    const saved = try f.snapshots().vtable.save(f, null, at);
++    const before = r.states.items.len;
++    var e: pc.Entry = .{ .tokens = @constCast(p[0 .. at + 1]), .at = at, .saved = saved, .bytes = 0, .born = at, .used = 0, .last = &.{} };
++    switch (how) {
++        .sync, .threaded => {
++            r.sync_writes = how == .sync;
++            rows.write.queued(r, &e, &.{});
++            rows.write.evicted(r, &e);
++            rows.write.dropped(r, &e);
++            while (r.states.items.len == before) {
++                rows.write.reap(r);
++                rows.write.io.nap();
++            }
++            f.snapshots().vtable.drop(f, saved);
++        },
++        .behind => {
++            const Release = struct {
++                fn call(ctx: *anyopaque, x: *pc.Entry) void {
++                    const ff: *Fake = @ptrCast(@alignCast(ctx));
++                    ff.snapshots().vtable.drop(ff, x.saved);
++                }
++            };
++            rows.behind.hand(r, .{ .entry = &e, .release = .{ .ctx = f, .call = Release.call } });
++            try testing.expect(rows.behind.settle(r, p));
++        },
++    }
++    try testing.expectEqual(before + 1, r.states.items.len);
++}
++
++/// State `i` read back equal to a fresh pass's image, and whether its own file is packed.
++fn readBack(r: *rows.Rows, f: *Fake, i: usize) !bool {
++    const s = r.states.items[i];
++    const back = try rows.read.read(r, i);
++    defer f.snapshots().vtable.drop(f, back);
++    const want = try f.gpa.alloc(u8, f.snapshots().vtable.bytes(f, s.at));
++    defer f.gpa.free(want);
++    f.build(s.at, want);
++    try testing.expectEqualSlices(u8, want, @as(*fake.Kept, @ptrCast(@alignCast(back))).img);
++    var buf: [1200]u8 = undefined;
++    var o = try rows.file.open(try rows.file.path(&buf, r.dir, &rows.chain.hex(s.name), ".st", false), .state, s.name, r.key);
++    defer o.close();
++    return o.trailer.flags & rows.file.packed_flag != 0;
++}
++
++test "rows compress: each writer's packed state reads back as kept, sealed or not, beside a plain one" {
++    const gpa = testing.allocator;
++    var buf: [128]u8 = undefined;
++    const dir = std.fmt.bufPrint(&buf, "/tmp/tf-compress-{d}", .{platform.c.getpid()}) catch unreachable;
++    defer rmTree(dir);
++    var p: [1200]u32 = undefined;
++    for (&p, 0..) |*t, i| t.* = @intCast(3000 + i * 7 % 1999);
++    for ([_]?rows.seal.Key{ null, @splat(0x3c) }) |key| {
++        var f: Fake = .{ .gpa = gpa };
++        const o: rows.Options = .{ .root = dir, .identity = 9, .cap = 1 << 34, .floor = 0, .daily = 1 << 40, .lookahead = 1, .spill = .evicted, .key = key };
++        {
++            const r = try rows.Rows.open(gpa, f.snapshots(), o); // plain, as before the setting
++            defer r.deinit();
++            try write(r, &f, &p, 300, .sync);
++        }
++        var packed_opts = o;
++        packed_opts.compress = true;
++        const r = try rows.Rows.open(gpa, f.snapshots(), packed_opts);
++        defer r.deinit();
++        try rows.behind.open(r);
++        try write(r, &f, &p, 600, .sync);
++        try write(r, &f, &p, 900, .threaded);
++        try write(r, &f, &p, 1100, .behind);
++        try testing.expectEqual(@as(usize, 4), r.states.items.len);
++        for (r.states.items, 0..) |s, i| try testing.expectEqual(s.at != 300, try readBack(r, &f, i)); // only the plain one unpacked
++        _ = r.forgetAll();
++        try testing.expectEqual(@as(usize, 0), f.live);
++    }
++}
+diff --git a/zig/src/core/rows_file.zig b/zig/src/core/rows_file.zig
+index e008461bb..d43053da3 100644
+--- a/zig/src/core/rows_file.zig
++++ b/zig/src/core/rows_file.zig
+@@ -4,6 +4,7 @@ const platform = @import("sys");
+ const builtin = @import("builtin");
+ const chain = @import("rows_chain.zig");
+ const aead = @import("rows_seal.zig");
++const pack = @import("rows_pack.zig");
+ const Name = chain.Name;
+ 
+ const MAGIC: u32 = 0x42524654; // "TFRB"
+@@ -18,6 +19,15 @@ pub const Kind = enum(u32) { block = 1, state = 2 };
+ /// A trailer flag: the payload and metadata are sealed under TENSORFOLD_ROWS_KEY_FILE's key (bit 0 is a state's own).
+ pub const sealed: u32 = 2;
+ 
++/// A trailer flag: the payload is packed frames (TENSORFOLD_ROWS_COMPRESS, rows_pack.zig), sealed after packing, and
++/// the trailer's `reserved` word holds its length unpacked.
++pub const packed_flag: u32 = 4;
++
++/// A file's payload bytes once read: unpacked when it is packed.
++pub fn rawLen(t: Trailer) u64 {
++    return if (t.flags & packed_flag != 0) t.reserved else t.payload;
++}
++
+ /// Every file's last 96 bytes: what it is, its sizes and hashes, its name and (a state) its position.
+ pub const Trailer = extern struct {
+     magic: u32 = MAGIC,
+@@ -112,6 +122,8 @@ pub const Writer = struct {
+     dest: [1200]u8 = undefined,
+     dest_len: usize = 0,
+     sealing: ?Sealing = null,
++    packer: ?*pack.Packer = null, // TENSORFOLD_ROWS_COMPRESS: each append packed before it is sealed and written
++    raw: u64 = 0, // payload bytes appended, before packing
+ 
+     /// A sealed file's key and its payload's stream (its metadata's starts when the trailer is known).
+     const Sealing = struct { key: aead.Key, payload: aead.Stream };
+@@ -153,8 +165,36 @@ pub const Writer = struct {
+         return w.tmp[0..w.tmp_len :0];
+     }
+ 
+-    /// Payload bytes, appended (sealed, they are hashed as they land on disk).
++    /// The payload packed from here on (TENSORFOLD_ROWS_COMPRESS): frames of at most `pack.frame` bytes each append.
++    pub fn compress(w: *Writer) !void {
++        std.debug.assert(w.payload == 0 and w.packer == null);
++        const p = try pack_memory.create(pack.Packer);
++        errdefer pack_memory.destroy(p);
++        p.* = try pack.Packer.init(pack_memory);
++        w.packer = p;
++    }
++
++    fn dropPacker(w: *Writer) void {
++        const p = w.packer orelse return;
++        p.deinit(pack_memory);
++        pack_memory.destroy(p);
++        w.packer = null;
++    }
++
++    /// Payload bytes, appended (packed first when it compresses; sealed, they are hashed as they land on disk).
+     pub fn append(w: *Writer, bytes: []const u8) !void {
++        w.raw += bytes.len;
++        const p = w.packer orelse return w.write(bytes);
++        var at: usize = 0;
++        while (at < bytes.len) {
++            const n = @min(pack.frame, bytes.len - at);
++            try w.write(p.pack(bytes[at..][0..n]));
++            at += n;
++        }
++    }
++
++    /// Payload bytes as they go on disk.
++    fn write(w: *Writer, bytes: []const u8) !void {
+         if (w.sealing) |*s| try w.sealedPut(&s.payload, bytes, &w.hash) else {
+             w.hash.update(bytes);
+             try put(w.io, w.fd, bytes);
+@@ -187,6 +227,11 @@ pub const Writer = struct {
+         var trailer = t;
+         trailer.payload = w.payload;
+         trailer.payload_hash = w.hash.final();
++        if (w.packer != null) {
++            trailer.flags |= packed_flag; // authenticated with the metadata, sealed
++            trailer.reserved = w.raw;
++        }
++        w.dropPacker();
+         var mh = std.hash.Wyhash.init(1);
+         if (w.sealing) |*s| {
+             // the metadata, then the envelope, both under the metadata's hash: every byte between payload and trailer
+@@ -225,6 +270,7 @@ pub const Writer = struct {
+ 
+     /// A write given up: the `.part` file goes.
+     pub fn abort(w: *Writer) void {
++        w.dropPacker();
+         if (w.fd >= 0) _ = platform.c.close(w.fd);
+         w.fd = -1;
+         _ = platform.c.unlink(w.tmpPath());
+@@ -309,8 +355,24 @@ pub fn open(file: [:0]const u8, kind: Kind, name: ?Name, key: ?aead.Key) !Opened
+     return o;
+ }
+ 
+-/// The payload into `into` (aligned reads from offset 0), checked against its hash; the bytes are its first `payload`.
++/// Where a writer's packing buffers and a packed payload's read live (page-sized, freed whole).
++const pack_memory = std.heap.page_allocator;
++
++/// The payload into `into`, checked against its hash (and opened, sealed), unpacked when it is packed: its first
++/// `rawLen` bytes. A packed payload is read into a buffer of its own first.
+ pub fn payload(o: *const Opened, into: Stage) ![]u8 {
++    if (o.trailer.flags & packed_flag == 0) return stored(o, into);
++    const raw = o.trailer.reserved;
++    if (std.mem.alignForward(u64, raw, alignment) > into.len) return error.RowsStage;
++    const buf = try stage(pack_memory, o.trailer.payload);
++    defer pack_memory.free(buf);
++    const got = try stored(o, buf);
++    pack.unpack(pack_memory, got, into[0..@intCast(raw)]) catch return error.RowsRead; // checked, yet no frames: damaged
++    return into[0..@intCast(raw)];
++}
++
++/// The payload as stored into `into` (aligned reads from offset 0), checked against its hash; its first `payload` bytes.
++fn stored(o: *const Opened, into: Stage) ![]u8 {
+     const n = o.trailer.payload;
+     const span = std.mem.alignForward(u64, n, alignment);
+     if (span > into.len) return error.RowsStage;
+diff --git a/zig/src/core/rows_io.zig b/zig/src/core/rows_io.zig
+index 6437fec1f..386c6d36e 100644
+--- a/zig/src/core/rows_io.zig
++++ b/zig/src/core/rows_io.zig
+@@ -56,6 +56,7 @@ pub const Worker = struct {
+     dir: [:0]u8,
+     io: file.IO,
+     key: ?seal.Key,
++    compress: bool, // TENSORFOLD_ROWS_COMPRESS: payloads packed before they are sealed
+     limit: u64,
+     used: u64 = 0,
+     slots: [max_jobs]?*Job = @splat(null),
+@@ -66,12 +67,12 @@ pub const Worker = struct {
+     refs: std.atomic.Value(u32) = .init(2),
+     thread: std.Thread,
+ 
+-    pub fn open(dir: []const u8, limit: u64, io: file.IO, key: ?seal.Key) !*Worker {
++    pub fn open(dir: []const u8, limit: u64, io: file.IO, key: ?seal.Key, compress: bool) !*Worker {
+         const w = try allocator.create(Worker);
+         errdefer allocator.destroy(w);
+         const owned = try allocator.dupeSentinel(u8, dir, 0);
+         errdefer allocator.free(owned);
+-        w.* = .{ .dir = owned, .io = io, .key = key, .limit = limit, .thread = undefined };
++        w.* = .{ .dir = owned, .io = io, .key = key, .compress = compress, .limit = limit, .thread = undefined };
+         w.thread = try std.Thread.spawn(.{}, run, .{w});
+         return w;
+     }
+@@ -249,6 +250,7 @@ pub const Worker = struct {
+             f.writer = try file.Writer.openUnique(w.dir, &chain.hex(f.trailer.name), ext, j.id, w.key);
+             const out = &f.writer.?;
+             out.io = w.io;
++            if (w.compress) try out.compress(); // a failure ends the job: destroy aborts the writer
+             var off: usize = 0;
+             while (off < f.payload.len) {
+                 if (!w.valid(j)) return error.Cancelled;
+@@ -258,7 +260,7 @@ pub const Worker = struct {
+             }
+             if (!w.valid(j)) return error.Cancelled;
+             f.bytes = try out.seal(f.trailer, f.meta, true);
+-            if (j.verify) try if (w.key) |k| verifySealed(f, k) else verifyFile(f);
++            if (j.verify) try if (w.key != null or w.compress) verifyRead(f, w.key) else verifyFile(f);
+         }
+         if (!w.valid(j)) return error.Cancelled;
+     }
+@@ -320,12 +322,12 @@ fn verifyFile(f: *const File) !void {
+     for (f.meta) |m| try compare(fd, m, &offset);
+ }
+ 
+-/// A sealed file read back as the store reads it, its plaintext compared with what was staged.
+-fn verifySealed(f: *const File, key: seal.Key) !void {
++/// A sealed or packed file read back as the store reads it, its plaintext compared with what was staged.
++fn verifyRead(f: *const File, key: ?seal.Key) !void {
+     const w = &f.writer.?;
+     var o = file.open(w.tmp[0..w.tmp_len :0], if (f.trailer.kind == @backingInt(file.Kind.state)) .state else .block, f.trailer.name, key) catch return error.VerifyFailed;
+     defer o.close();
+-    if (o.trailer.payload != f.payload.len) return error.VerifyFailed;
++    if (file.rawLen(o.trailer) != f.payload.len) return error.VerifyFailed;
+     const stage = try file.stage(allocator, f.payload.len);
+     defer allocator.free(stage);
+     const got = file.payload(&o, stage) catch return error.VerifyFailed;
+@@ -370,7 +372,7 @@ fn job(id: u64, wants: []Want, files: []File) Job {
+ }
+ 
+ fn threadless() Worker {
+-    return .{ .dir = undefined, .io = .{}, .key = null, .limit = 1 << 20, .thread = undefined };
++    return .{ .dir = undefined, .io = .{}, .key = null, .compress = false, .limit = 1 << 20, .thread = undefined };
+ }
+ 
+ test "rows io: jobs are run and taken in the order they were staged, whatever slot each holds" {
+diff --git a/zig/src/core/rows_pack.zig b/zig/src/core/rows_pack.zig
+new file mode 100644
+index 000000000..0dee6adfe
+--- /dev/null
++++ b/zig/src/core/rows_pack.zig
+@@ -0,0 +1,189 @@
++//! TENSORFOLD_ROWS_COMPRESS=1: a disk file's payload as frames. A frame keeps a piece's even bytes as they are and
++//! Huffman codes its odd ones with the standard library's deflate: a little-endian bf16's odd byte is its sign and
++//! exponent, which take few values and code short, while its mantissa byte barely would. Lossless: a frame decodes to
++//! the very bytes it took.
++const std = @import("std");
++const flate = std.compress.flate;
++
++/// Raw bytes a frame holds at most: a longer append goes out as several frames.
++pub const frame = 4 << 20;
++
++/// A frame's header: the raw bytes it holds and the coded bytes of its odd plane (0: the frame is raw, as it came).
++const Header = extern struct { raw: u32, coded: u32 };
++
++/// Room for one frame's odd plane and its coded bytes; one a writer.
++pub const Packer = struct {
++    plane: []u8,
++    out: []u8,
++
++    pub fn init(a: std.mem.Allocator) !Packer {
++        const plane = try a.alloc(u8, frame / 2);
++        errdefer a.free(plane);
++        return .{ .plane = plane, .out = try a.alloc(u8, @sizeOf(Header) + frame) };
++    }
++
++    pub fn deinit(p: *Packer, a: std.mem.Allocator) void {
++        a.free(p.plane);
++        a.free(p.out);
++    }
++
++    /// `bytes` (at most `frame`) as one frame, in `p.out`: the even plane (and an odd length's last byte), then the odd
++    /// plane coded, when that is shorter; else the bytes raw.
++    pub fn pack(p: *Packer, bytes: []const u8) []const u8 {
++        std.debug.assert(bytes.len <= frame);
++        const half = bytes.len / 2;
++        const kept = bytes.len - half; // the even plane, an odd length's last byte with it
++        const body = p.out[@sizeOf(Header)..];
++        for (0..half) |i| {
++            body[i] = bytes[2 * i];
++            p.plane[i] = bytes[2 * i + 1];
++        }
++        if (bytes.len % 2 == 1) body[half] = bytes[bytes.len - 1];
++        const coded = code(p.plane[0..half], body[kept..][0..half -| 1]) orelse 0;
++        const h: Header = .{ .raw = @intCast(bytes.len), .coded = @intCast(coded) };
++        @memcpy(p.out[0..@sizeOf(Header)], std.mem.asBytes(&h));
++        if (coded == 0) @memcpy(body[0..bytes.len], bytes);
++        return p.out[0 .. @sizeOf(Header) + if (coded == 0) bytes.len else kept + coded];
++    }
++};
++
++/// Every frame of `in` decoded into `out`, which must be exactly the raw payload's length.
++pub fn unpack(a: std.mem.Allocator, in: []const u8, out: []u8) !void {
++    const plane = try a.alloc(u8, @min(frame, out.len) / 2);
++    defer a.free(plane);
++    const window = try a.alloc(u8, flate.max_window_len); // the decoder's history: a direct read is not safe here
++    defer a.free(window);
++    var at: usize = 0;
++    var done: usize = 0;
++    while (at < in.len) {
++        if (in.len - at < @sizeOf(Header)) return error.RowsPack;
++        const h = std.mem.bytesToValue(Header, in[at..][0..@sizeOf(Header)]);
++        at += @sizeOf(Header);
++        const half = h.raw / 2;
++        const kept = h.raw - half;
++        const stored: usize = if (h.coded == 0) h.raw else kept + h.coded;
++        if (h.raw > frame or h.raw > out.len - done or stored > in.len - at) return error.RowsPack;
++        const dest = out[done..][0..h.raw];
++        if (h.coded == 0) @memcpy(dest, in[at..][0..h.raw]) else {
++            var r: std.Io.Reader = .fixed(in[at + kept ..][0..h.coded]);
++            var d: flate.Decompress = .init(&r, .raw, window);
++            d.reader.readSliceAll(plane[0..half]) catch return error.RowsPack;
++            const even = in[at..][0..kept];
++            for (0..half) |i| {
++                dest[2 * i] = even[i];
++                dest[2 * i + 1] = plane[i];
++            }
++            if (h.raw % 2 == 1) dest[h.raw - 1] = even[half];
++        }
++        at += stored;
++        done += h.raw;
++    }
++    if (done != out.len) return error.RowsPack;
++}
++
++/// `plane` Huffman coded into `out`; null when it does not fit there (no shorter than it is).
++fn code(plane: []const u8, out: []u8) ?usize {
++    if (plane.len < 64) return null; // nothing to gain, and the coder wants room for its header
++    var w: std.Io.Writer = .fixed(out);
++    var buf: [1 << 16]u8 = undefined;
++    var h = flate.Compress.Huffman.init(&w, &buf, .raw) catch return null;
++    h.writer.writeAll(plane) catch return null;
++    h.finish() catch return null;
++    return w.end;
++}
++
++/// Bytes a payload of `raw` bytes takes at most once packed: its frames' headers beside it.
++pub fn bound(raw: u64) u64 {
++    return raw + (raw / frame + 1) * @sizeOf(Header);
++}
++
++const testing = std.testing;
++
++/// `n` bf16 values as an attention cache holds them: each channel of 128 its own scale (log-normal), values normal.
++fn rows(a: std.mem.Allocator, n: usize, seed: u64) ![]u8 {
++    const out = try a.alloc(u8, 2 * n);
++    var prng = std.Random.DefaultPrng.init(seed);
++    const rnd = prng.random();
++    var scales: [128]f32 = undefined;
++    for (&scales) |*s| s.* = 0.5 * @exp(rnd.floatNorm(f32));
++    for (0..n) |i| {
++        const v: f32 = rnd.floatNorm(f32) * scales[i % scales.len];
++        const bits: u32 = @bitCast(v);
++        const b: u16 = @truncate((bits + 0x7fff + ((bits >> 16) & 1)) >> 16); // round to nearest even, as a cast does
++        std.mem.writeInt(u16, out[2 * i ..][0..2], b, .little);
++    }
++    return out;
++}
++
++fn now() i128 {
++    var t: std.c.timespec = undefined;
++    _ = std.c.clock_gettime(.MONOTONIC, &t);
++    return @as(i128, t.sec) * std.time.ns_per_s + t.nsec;
++}
++
++/// `bytes` packed frame by frame, as a writer appends them.
++fn packAll(a: std.mem.Allocator, bytes: []const u8) ![]u8 {
++    var p = try Packer.init(a);
++    defer p.deinit(a);
++    var out: std.ArrayList(u8) = .empty;
++    errdefer out.deinit(a);
++    var at: usize = 0;
++    while (at < bytes.len) {
++        const n = @min(frame, bytes.len - at);
++        try out.appendSlice(a, p.pack(bytes[at..][0..n]));
++        at += n;
++    }
++    return out.toOwnedSlice(a);
++}
++
++test "rows pack: bf16 rows, random bytes, an odd length and nothing at all decode to the very bytes they were" {
++    const a = testing.allocator;
++    const bf16 = try rows(a, (frame + 12345) / 2, 7); // two frames, the second short
++    defer a.free(bf16);
++    const noise = try a.alloc(u8, 70_001);
++    defer a.free(noise);
++    var prng = std.Random.DefaultPrng.init(3);
++    prng.random().bytes(noise);
++    for ([_][]const u8{ bf16, noise, noise[0..1], &.{} }) |raw| {
++        const packed_ = try packAll(a, raw);
++        defer a.free(packed_);
++        try testing.expect(packed_.len <= bound(raw.len));
++        const back = try a.alloc(u8, raw.len);
++        defer a.free(back);
++        try unpack(a, packed_, back);
++        try testing.expectEqualSlices(u8, raw, back);
++    }
++    const packed_ = try packAll(a, bf16);
++    defer a.free(packed_);
++    try testing.expect(packed_.len * 5 < bf16.len * 4); // bf16 rows: 1.25x at least
++    const short = try a.alloc(u8, bf16.len - 1);
++    defer a.free(short);
++    try testing.expectError(error.RowsPack, unpack(a, packed_, short)); // a length that is not the payload's
++    const back = try a.alloc(u8, bf16.len);
++    defer a.free(back);
++    try testing.expectError(error.RowsPack, unpack(a, packed_[0 .. packed_.len - 1], back)); // cut short
++}
++
++test "rows pack: ratio and time a GiB on bf16 rows (TF_ROWS_PACK_BENCH=1 prints them)" {
++    const a = testing.allocator;
++    if (!std.mem.eql(u8, std.mem.span(std.c.getenv("TF_ROWS_PACK_BENCH") orelse ""), "1")) return;
++    const raw = try rows(a, 64 << 20, 11); // 128 MiB
++    defer a.free(raw);
++    var t0 = now();
++    const packed_ = try packAll(a, raw);
++    defer a.free(packed_);
++    const pack_ns = now() - t0;
++    const back = try a.alloc(u8, raw.len);
++    defer a.free(back);
++    t0 = now();
++    try unpack(a, packed_, back);
++    const unpack_ns = now() - t0;
++    try testing.expectEqualSlices(u8, raw, back);
++    const gib = @as(f64, @floatFromInt(raw.len)) / (1 << 30);
++    std.debug.print("rows pack: {d:.3}x on {d} MiB of bf16 rows; pack {d:.2} s a GiB, unpack {d:.2} s a GiB\n", .{
++        @as(f64, @floatFromInt(raw.len)) / @as(f64, @floatFromInt(packed_.len)),
++        raw.len >> 20,
++        @as(f64, @floatFromInt(pack_ns)) / 1e9 / gib,
++        @as(f64, @floatFromInt(unpack_ns)) / 1e9 / gib,
++    });
++}
+diff --git a/zig/src/core/rows_prefetch.zig b/zig/src/core/rows_prefetch.zig
+index 889f753be..d8289c521 100644
+--- a/zig/src/core/rows_prefetch.zig
++++ b/zig/src/core/rows_prefetch.zig
+@@ -438,7 +438,7 @@ pub fn readFiles(f: *Prefetch, rd: *Read) anyerror!void {
+         const path = try file.path(&buf, f.dir, &chain.hex(p.name), ext(p.kind), false);
+         var o = try file.open(path, p.kind, p.name, f.key);
+         defer o.close();
+-        if (o.trailer.payload != p.len or o.trailer.block != f.block or o.trailer.at != p.at) return error.RowsRead;
++        if (file.rawLen(o.trailer) != p.len or o.trailer.block != f.block or o.trailer.at != p.at) return error.RowsRead;
+         const span = std.mem.alignForward(u64, p.len, file.alignment);
+         _ = try file.payload(&o, @alignCast(rd.buf[@intCast(p.off)..][0..@intCast(span)]));
+         rd.disk += o.trailer.payload + o.trailer.meta + @sizeOf(file.Trailer);
+diff --git a/zig/src/core/rows_read.zig b/zig/src/core/rows_read.zig
+index 8a3d00295..2e048c7b9 100644
+--- a/zig/src/core/rows_read.zig
++++ b/zig/src/core/rows_read.zig
+@@ -44,7 +44,7 @@ fn one(r: *Rows, name: Name, kind: file.Kind, ext: []const u8, at: u32, ranges:
+     const p = try file.path(&buf, r.dir, &chain.hex(name), ext, false);
+     var o = file.open(p, kind, name, r.key) catch |err| return bad(r, name, ext, err);
+     defer o.close();
+-    if (o.trailer.payload != n or o.trailer.block != r.keying.block or o.trailer.at != at) return bad(r, name, ext, error.RowsRead);
++    if (file.rawLen(o.trailer) != n or o.trailer.block != r.keying.block or o.trailer.at != at) return bad(r, name, ext, error.RowsRead);
+     const stage = try r.staged(n);
+     const got = file.payload(&o, stage) catch |err| return bad(r, name, ext, err);
+     try scatter(r, name, ext, saved, ranges, got);
+diff --git a/zig/src/core/rows_store.zig b/zig/src/core/rows_store.zig
+index 29ffe5561..ba6bb540c 100644
+--- a/zig/src/core/rows_store.zig
++++ b/zig/src/core/rows_store.zig
+@@ -74,6 +74,7 @@ pub const Options = struct {
+     slots: ?usize = null, // --checkpoint-slots: the RAM store's states at most, beside this one (null: the family's)
+     min_tokens: u32 = 0, // states shorter than this stay in RAM only (TENSORFOLD_ROWS_MIN_TOKENS when 0)
+     key: ?seal.Key = null, // files sealed under this key (TENSORFOLD_ROWS_KEY_FILE's when null; neither: plain)
++    compress: bool = false, // payloads packed before sealing (TENSORFOLD_ROWS_COMPRESS=1 sets it too)
+ };
+ 
+ /// TENSORFOLD_ROWS_MIN_TOKENS: the shortest state worth disk writes; unset or malformed is 0 (every state).
+@@ -136,6 +137,7 @@ pub const Rows = struct {
+     fetch: ?*@import("rows_prefetch.zig").Prefetch = null, // states read ahead for queued requests (a lane host's)
+     key: ?seal.Key = null, // every file is sealed under it, and the directory is keyed by its fingerprint
+     behind: ?*behind.Behind = null, // TENSORFOLD_ROWS_ASYNC=1: evicted states written behind (rows_behind.zig)
++    compress: bool = false, // TENSORFOLD_ROWS_COMPRESS=1: every payload written packed (rows_pack.zig), then sealed
+ 
+     /// The store under `o.root` for `o.identity` (made 0700 when missing); its files are read, unreferenced blocks go.
+     pub fn open(gpa: Allocator, family: pc.Snapshots, o: Options) !*Rows {
+@@ -148,6 +150,7 @@ pub const Rows = struct {
+         try r.settle(&dropped);
+         r.stamp();
+         r.sync_writes = o.sync_writes or (if (platform.c.getenv("TENSORFOLD_ROWS_SYNC")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
++        r.compress = o.compress or (if (platform.c.getenv("TENSORFOLD_ROWS_COMPRESS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
+         r.staging_bytes = o.staging_bytes;
+         r.min_tokens = if (o.min_tokens > 0) o.min_tokens else minTokensEnv();
+         r.next_job = @truncate(@as(u128, @intCast(write.nowNs())));
+diff --git a/zig/src/core/rows_write.zig b/zig/src/core/rows_write.zig
+index c7a4ffd50..35145ea71 100644
+--- a/zig/src/core/rows_write.zig
++++ b/zig/src/core/rows_write.zig
+@@ -311,7 +311,7 @@ fn skip(r: *Rows, name: chain.Name, at: u32, err: anyerror) void {
+ }
+ 
+ fn stageJob(r: *Rows, prepared: *const Job, may_wait: bool) !void {
+-    if (r.worker == null) r.worker = try io.Worker.open(r.dir, r.staging_bytes, r.file_io, r.key);
++    if (r.worker == null) r.worker = try io.Worker.open(r.dir, r.staging_bytes, r.file_io, r.key, r.compress);
+     const w = r.worker.?;
+     if (w.names(prepared.name)) return;
+     const e = prepared.entry;
+diff --git a/zig/src/core/rows_write_sync.zig b/zig/src/core/rows_write_sync.zig
+index 79fbfc521..90efdd739 100644
+--- a/zig/src/core/rows_write_sync.zig
++++ b/zig/src/core/rows_write_sync.zig
+@@ -206,6 +206,7 @@ fn unit(r: *Rows, j: *Job) !void {
+         var wr = try file.Writer.open(r.dir, &chain.hex(w.name), ".blk", r.key);
+         errdefer wr.abort();
+         wr.io = r.file_io;
++        if (r.compress) try wr.compress();
+         try wr.append(stage[0..@intCast(n)]);
+         const bytes = try wr.finish(.{ .kind = @backingInt(file.Kind.block), .payload = 0, .payload_hash = 0, .name = w.name, .block = r.keying.block }, &.{}, false);
+         try r.blocks.put(r.gpa, chain.stem(w.name), .{ .bytes = bytes });
+@@ -217,6 +218,7 @@ fn unit(r: *Rows, j: *Job) !void {
+     if (j.writer == null) {
+         j.writer = try file.Writer.open(r.dir, &chain.hex(j.name), ".st", r.key);
+         j.writer.?.io = r.file_io;
++        if (r.compress) try j.writer.?.compress(); // a failure ends the job, which aborts the writer
+     }
+     if (j.own_i < j.own.len) {
+         var pieces: std.ArrayList(image.Range) = .empty;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index dc129e92c..9b53aad69 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -110,6 +110,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TENSORFOLD_PROMPT_CACHE_PARTIAL", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TENSORFOLD_ROWS_RETURNING", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TENSORFOLD_ROWS_ASYNC", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TENSORFOLD_ROWS_COMPRESS", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TENSORFOLD_ROWS_KEY_FILE", .scope = .cuda, .kind = .path, .forms = "a path without control characters to a file holding a 256-bit key: 32 raw bytes or 64 hex digits" },
+     .{ .name = "TF_ROCE_GID_INDEX", .scope = .cuda, .kind = .u32, .forms = "a whole GID index from 0 to 2147483647" },
+     .{ .name = "TF_QWEN35_CHUNK_SOLO", .scope = .cuda, .kind = .size, .forms = "a solo prompt pass's rows, 4096 (off) or 8192" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 5dc858d2c..1ead154ee 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -180,8 +180,8 @@ test "environment: word switches take 0 and 1 and the word forms in any case; ex
+     try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_KV_SPLIT", "true"));
+ }
+ 
+-test "environment: the keep-others, partial, rows-returning and rows-async switches are exact 0 or 1, checked when the CUDA backend starts" {
+-    for ([_][:0]const u8{ "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", "TENSORFOLD_PROMPT_CACHE_PARTIAL", "TENSORFOLD_ROWS_RETURNING", "TENSORFOLD_ROWS_ASYNC" }) |name| {
++test "environment: the keep-others, partial and rows switches (returning, async, compress) are exact 0 or 1, checked when the CUDA backend starts" {
++    for ([_][:0]const u8{ "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", "TENSORFOLD_PROMPT_CACHE_PARTIAL", "TENSORFOLD_ROWS_RETURNING", "TENSORFOLD_ROWS_ASYNC", "TENSORFOLD_ROWS_COMPRESS" }) |name| {
+         for ([_][]const u8{ "true", "on", "yes", "01", " 1", "1 ", "2" }) |raw| {
+             try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
+             const why = (try e.refusal(a, Env{ .name = name, .raw = raw }, .{ .cuda = true })).?;
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index 940ed453c..d3a7d90ea 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -108,6 +108,8 @@ pub const valid = [_]Case{
+     .{ .name = "TENSORFOLD_ROWS_RETURNING", .raw = "1", .n = 1 },
+     .{ .name = "TENSORFOLD_ROWS_ASYNC", .raw = "0", .n = 0 },
+     .{ .name = "TENSORFOLD_ROWS_ASYNC", .raw = "1", .n = 1 },
++    .{ .name = "TENSORFOLD_ROWS_COMPRESS", .raw = "0", .n = 0 },
++    .{ .name = "TENSORFOLD_ROWS_COMPRESS", .raw = "1", .n = 1 },
+     .{ .name = "TENSORFOLD_ROWS_KEY_FILE", .raw = "/etc/tensorfold/rows.key", .n = 0 },
+     .{ .name = "TF_PROMPT_INTERMEDIATE", .raw = "0", .n = 0 },
+     .{ .name = "TF_PROMPT_INTERMEDIATE", .raw = "1", .n = 1 },

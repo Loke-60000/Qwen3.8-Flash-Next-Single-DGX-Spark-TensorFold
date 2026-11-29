@@ -1,0 +1,691 @@
+diff --git a/zig/src/core/kv_pool.zig b/zig/src/core/kv_pool.zig
+index a91ed2359..b363c9a9e 100644
+--- a/zig/src/core/kv_pool.zig
++++ b/zig/src/core/kv_pool.zig
+@@ -234,7 +234,6 @@ pub const Pool = struct {
+     free: []u32, // a stack of free ids, `nfree` deep
+     nfree: usize,
+     promised: usize = 0,
+-    nreclaimable: usize = 0, // one non-lease holder, so eviction can free the page
+     nkept: usize = 0, // pages with a holder beyond their leases; may also be leased
+     nleased: usize = 0, // pages mapped by at least one lease, counted once
+     page_bytes: u64,
+@@ -245,6 +244,7 @@ pub const Pool = struct {
+     depth: u8 = 0, // public changes in progress: the outermost one notifies, after nested calls and rollbacks
+     retired: retirement.Retired = .{}, // pages a lease gave back mid-stream, until their readers are done
+     freed: ?Freed = null,
++    marks: []bool, // a flag a page: `evictable`'s answer, rebuilt at each ask
+ 
+     pub fn init(gpa: Allocator, count: usize, page_bytes: u64) !Pool {
+         const refs = try gpa.alloc(u32, count);
+@@ -252,16 +252,19 @@ pub const Pool = struct {
+         const leased = try gpa.alloc(u32, count);
+         errdefer gpa.free(leased);
+         const free = try gpa.alloc(u32, count);
++        errdefer gpa.free(free);
++        const marks = try gpa.alloc(bool, count);
+         @memset(refs, 0);
+         @memset(leased, 0);
+         for (free, 0..) |*f, i| f.* = @intCast(count - 1 - i); // page 0 taken first
+-        return .{ .gpa = gpa, .refs = refs, .leased = leased, .free = free, .nfree = count, .page_bytes = page_bytes };
++        return .{ .gpa = gpa, .refs = refs, .leased = leased, .free = free, .nfree = count, .page_bytes = page_bytes, .marks = marks };
+     }
+ 
+     pub fn deinit(p: *Pool) void {
+         p.gpa.free(p.refs);
+         p.gpa.free(p.leased);
+         p.gpa.free(p.free);
++        p.gpa.free(p.marks);
+         p.retired.deinit(p.gpa);
+         p.* = undefined;
+     }
+@@ -275,12 +278,26 @@ pub const Pool = struct {
+         return p.nfree - p.promised;
+     }
+ 
+-    /// Pages the store alone holds whose readers are done: evicting its idle leaves frees them now.
++    /// Pages the stores' evictions free now (`evictable`): what a promise or a run's claim can reclaim.
+     pub fn reclaimable(p: *const Pool) usize {
+-        return p.nreclaimable - retirement.waiting(p);
++        var n: usize = 0;
++        for (p.evictable()) |x| n += @intFromBool(x);
++        return n;
++    }
++
++    /// The pages eviction frees now, flagged by id: only a store holds them, no reader waits on them, and a store in the
++    /// chain frees them (Reclaim.frees), so a page on a running stream's path never counts. Admission, `fits`,
++    /// `reclaimable` and `runFits` all count these, so what they accept a promise or a claim can then place.
++    fn evictable(p: *const Pool) []const bool {
++        const m = p.marks; // the slice is writable from a const pool: only the engine thread asks
++        @memset(m, false);
++        for (p.reclaims.hooks()) |r| if (r.frees == null) @memset(m, true); // a store that does not say: every page
++        for (p.reclaims.hooks()) |r| if (r.frees) |f| f(r.ctx, m);
++        for (m, p.refs, p.leased, 0..) |*x, r, l, i| x.* = x.* and r == 1 and l == 0 and !retirement.waits(p, i);
++        return m;
+     }
+ 
+-    /// Whether `need` pages could be promised now, the store's idle pages counted.
++    /// Whether `need` pages could be promised now, the pages eviction frees counted.
+     pub fn fits(p: *const Pool, need: usize) bool {
+         return p.available() + p.reclaimable() >= p.want(need);
+     }
+@@ -305,7 +322,6 @@ pub const Pool = struct {
+     fn ownership(p: *Pool, id: usize, refs: u32, leased: u32) void {
+         const r = p.refs[id];
+         const l = p.leased[id];
+-        p.nreclaimable = p.nreclaimable - @intFromBool(r == 1 and l == 0) + @intFromBool(refs == 1 and leased == 0);
+         p.nkept = p.nkept - @intFromBool(r > l) + @intFromBool(refs > leased);
+         p.nleased = p.nleased - @intFromBool(l > 0) + @intFromBool(leased > 0);
+         p.refs[id] = refs;
+@@ -496,28 +512,24 @@ pub const Pool = struct {
+ 
+     /// The first id of `k` consecutive free pages, highest first (the free stack hands out low ids), or null.
+     pub fn findRun(p: *const Pool, k: usize) ?u32 {
+-        return p.runAt(k, false);
++        return p.runAt(k, null);
+     }
+ 
+     /// Whether `k` consecutive pages could be had now, the pages a store can evict counted free: `claimRun` evicts for
+     /// them. A page a store holds outside what it evicts (a disk read's, say) is not, or the claim would then fail.
+     pub fn runFits(p: *const Pool, k: usize) bool {
+-        return p.runAt(k, true) != null;
+-    }
+-
+-    /// Whether a store in the reclaim chain frees page `id`, which no lease maps, by evicting.
+-    fn evictable(p: *const Pool, id: usize) bool {
+-        for (p.reclaims.hooks()) |r| if (if (r.frees) |f| f(r.ctx, @intCast(id)) else true) return true;
+-        return false;
++        if (k == 0 or k > p.refs.len) return false;
++        return p.runAt(k, p.evictable()) != null;
+     }
+ 
+-    fn runAt(p: *const Pool, k: usize, idle_free: bool) ?u32 {
++    /// The highest run of `k` pages each free, or flagged in `evicts` when given.
++    fn runAt(p: *const Pool, k: usize, evicts: ?[]const bool) ?u32 {
+         if (k == 0 or k > p.refs.len) return null;
+         var end = p.refs.len;
+         while (end >= k) {
+             const start = end - k;
+-            const busy = for (p.refs[start..end], p.leased[start..end], start..) |r, l, i| {
+-                if ((r != 0 and !(idle_free and r == 1 and l == 0 and p.evictable(i))) or retirement.held(p, i)) break i;
++            const busy = for (p.refs[start..end], start..) |r, i| {
++                if (if (evicts) |e| !e[i] and (r != 0 or retirement.held(p, i)) else r != 0 or retirement.held(p, i)) break i;
+             } else null;
+             if (busy) |i| end = i else return @intCast(start);
+         }
+diff --git a/zig/src/core/kv_pool_counts_test.zig b/zig/src/core/kv_pool_counts_test.zig
+index 9949c03b3..32b4500a7 100644
+--- a/zig/src/core/kv_pool_counts_test.zig
++++ b/zig/src/core/kv_pool_counts_test.zig
+@@ -14,7 +14,7 @@ fn scan(p: *const kv.Pool) !void {
+         if (r == 0) free += 1;
+         if (r > l) kept += 1;
+         if (l != 0) leased += 1;
+-        if (r == 1 and l == 0) reclaimable += 1;
++        if (r == 1 and l == 0 and p.reclaims.n > 0) reclaimable += 1; // with no store, no eviction frees it
+         var listed: usize = 0;
+         for (p.free[0..p.nfree]) |f| if (f == id) {
+             listed += 1;
+@@ -29,6 +29,11 @@ fn scan(p: *const kv.Pool) !void {
+     try equal(p.promised == 0 and leased == 0 and free + kept == p.total(), p.idle());
+ }
+ 
++/// A store in the reclaim chain that names no pages (Reclaim.frees null): every page held alone counts.
++fn never(_: *anyopaque, _: usize) bool {
++    return false;
++}
++
+ test "page accounting: overlapping cache and multiple lease holders count unique pages" {
+     var p = try kv.Pool.init(std.testing.allocator, 8, 4096);
+     defer p.deinit();
+@@ -55,6 +60,9 @@ test "page accounting: overlapping cache and multiple lease holders count unique
+     try scan(&p);
+     p.finish(&a);
+     try scan(&p);
++    try equal(@as(usize, 0), p.reclaimable()); // no store to evict it
++    var store: u8 = 0;
++    try p.joinReclaim(.{ .ctx = &store, .call = never });
+     try equal(@as(usize, 1), p.reclaimable());
+     p.retain(id);
+     try scan(&p);
+diff --git a/zig/src/core/kv_pool_parts_test.zig b/zig/src/core/kv_pool_parts_test.zig
+index 70a567f89..379f057d2 100644
+--- a/zig/src/core/kv_pool_parts_test.zig
++++ b/zig/src/core/kv_pool_parts_test.zig
+@@ -95,7 +95,7 @@ const World = struct {
+         w.f = .{ .pool = &w.pool };
+         w.store = try radix.Store.initGroups(testing.allocator, w.f.snapshots(), radix.pagesOf(Pool, &w.pool, page_bytes), rules, .{ .parts = specs, .legacy = false }, w.f.hooks());
+         w.store.limit(.{ .pages = pages, .snaps = 8 });
+-        try w.pool.joinReclaim(.{ .ctx = &w.store, .call = reclaim });
++        try w.pool.joinReclaim(.{ .ctx = &w.store, .call = reclaim, .frees = frees });
+     }
+     fn deinit(w: *World) void {
+         w.pool.leaveReclaim(&w.store);
+@@ -103,6 +103,10 @@ const World = struct {
+         expect(w.pool.idle() and w.pool.available() == w.pool.total()) catch @panic("pages left after close");
+         w.pool.deinit();
+     }
++    fn frees(ctx: *anyopaque, out: []bool) void {
++        const s: *radix.Store = @ptrCast(@alignCast(ctx));
++        s.frees(out);
++    }
+     fn reclaim(ctx: *anyopaque, want: usize) bool {
+         const s: *radix.Store = @ptrCast(@alignCast(ctx));
+         @as(*World, @fieldParentPtr("store", s)).reclaims += 1;
+diff --git a/zig/src/core/kv_pool_retire.zig b/zig/src/core/kv_pool_retire.zig
+index 227e34b8a..cb9828b3d 100644
+--- a/zig/src/core/kv_pool_retire.zig
++++ b/zig/src/core/kv_pool_retire.zig
+@@ -120,13 +120,9 @@ fn clear(p: *Pool, id: u32) void {
+     if (i < r.marked.items.len) r.slots.getPtr(r.marked.items[i]).?.* = i;
+ }
+ 
+-/// Pages the store alone holds whose readers are not done: reclaiming them frees nothing until `settle`.
+-pub fn waiting(p: *const Pool) usize {
+-    const r = &p.retired;
+-    var n: usize = 0;
+-    for (r.marked.items, r.tokens.items) |id, reader|
+-        n += @intFromBool(reader > r.settled and p.refs[id] == 1 and p.leased[id] == 0);
+-    return n;
++/// Whether page `id`'s readers are not done: its last holder's release leaves it pending, not free.
++pub fn waits(p: *const Pool, id: usize) bool {
++    return p.retired.marked.items.len > 0 and p.retired.token(id) > p.retired.settled;
+ }
+ 
+ fn firstDue(p: *const Pool) ?usize {
+diff --git a/zig/src/core/kv_pool_store_test.zig b/zig/src/core/kv_pool_store_test.zig
+index 7f3699267..85237a57d 100644
+--- a/zig/src/core/kv_pool_store_test.zig
++++ b/zig/src/core/kv_pool_store_test.zig
+@@ -75,6 +75,23 @@ const World = struct {
+         return s.reclaim(want);
+     }
+ 
++    fn frees(ctx: *anyopaque, out: []bool) void {
++        const s: *radix.Store = @ptrCast(@alignCast(ctx));
++        s.frees(out);
++    }
++
++    /// What the pool counts as reclaimable is exactly what eviction frees: a reclaim for `want` pages succeeds when
++    /// they fit, and frees every counted page, and no other, when they do not.
++    fn probe(w: *World, want: usize) !void {
++        const counted = w.pool.reclaimable();
++        const before = w.pool.available();
++        const fits = w.pool.fits(want);
++        try expectEqual(before + counted >= want, fits);
++        try expectEqual(fits, w.store.reclaim(want));
++        try expect(w.pool.available() <= before + counted); // no page it did not count
++        if (!fits) try expectEqual(before + counted, w.pool.available()); // and every page it counted
++    }
++
+     /// A request as the backend admits it: resume, promise the rest of its need, cover it, keep at its marks.
+     fn admit(w: *World, a: Allocator, prompt: []const u32, history: u32, max_new: u32) !void {
+         var adopt: std.ArrayList(u32) = .empty;
+@@ -84,7 +101,12 @@ const World = struct {
+         errdefer w.pool.finish(&l);
+         try w.pool.adopt(&l, adopt.items);
+         const need = layout.need(prompt.len, max_new, 1);
+-        try w.pool.promise(&l, need - adopt.items.len);
++        const fits = w.pool.fits(need - adopt.items.len);
++        w.pool.promise(&l, need - adopt.items.len) catch |e| {
++            try expect(!fits); // admission said no too
++            return e;
++        };
++        try expect(fits); // and never refused what it admitted
+         try w.pool.cover(&l, need, w.table.table());
+         for (plan.marks) |m| {
+             var path: [64]u32 = undefined;
+@@ -125,16 +147,15 @@ const World = struct {
+         var zero: usize = 0;
+         var kept: usize = 0;
+         var mapped: usize = 0;
+-        var reclaimable: usize = 0;
+         for (refs[0..n], leased[0..n]) |r, l| {
+             zero += @intFromBool(r == 0);
+             kept += @intFromBool(r > l);
+             mapped += @intFromBool(l > 0);
+-            reclaimable += @intFromBool(r == 1 and l == 0);
+         }
+         try expectEqual(zero, w.pool.nfree);
+         try expectEqual(kv.Census{ .total = n, .free = zero, .promised = promised, .kept = kept, .leased = mapped }, w.pool.census());
+-        try expectEqual(reclaimable, w.pool.reclaimable());
++        const reclaimable = w.pool.reclaimable();
++        for (w.pool.marks, refs[0..n], leased[0..n]) |m, r, l| if (m) try expect(r == 1 and l == 0); // never a page in use
+         for (0..n + 1) |need| try expectEqual(zero - promised + reclaimable >= need, w.pool.fits(need));
+     }
+ 
+@@ -156,7 +177,7 @@ fn run(w: *World, seed: u64, pages: usize) !void {
+     w.* = .{ .gpa = gpa, .pool = try Pool.init(gpa, pages, layout.pageBytes()), .store = undefined, .family = family };
+     w.store = try radix.Store.init(gpa, family.snapshots(), radix.pagesOf(Pool, &w.pool, w.pool.page_bytes), .{ .page = page, .min_gap = 8, .min_prompt = 0, .tail = true });
+     w.store.limit(.{ .pages = pages / 2, .snaps = 4 });
+-    try w.pool.joinReclaim(.{ .ctx = &w.store, .call = World.reclaim });
++    try w.pool.joinReclaim(.{ .ctx = &w.store, .call = World.reclaim, .frees = World.frees });
+     var convs: [4][64]u32 = undefined;
+     var lens: [4]u32 = @splat(0);
+     for (&convs, 0..) |*c, k| for (c, 0..) |*t, i| {
+@@ -181,7 +202,7 @@ fn run(w: *World, seed: u64, pages: usize) !void {
+             },
+             5...7 => if (w.streams.items.len > 0) w.end(rnd.uintLessThan(usize, w.streams.items.len)), // finish or cancel
+             8 => w.store.limit(.{ .pages = rnd.uintLessThan(usize, pages), .snaps = rnd.uintLessThan(usize, 6) }),
+-            else => _ = w.store.reclaim(rnd.uintLessThan(usize, pages)),
++            else => try w.probe(rnd.uintLessThan(usize, pages + 4)),
+         }
+         try w.check();
+     }
+@@ -286,3 +307,47 @@ test "a legacy save that reclaims pool pages while keeping onto a leaf with no e
+     store.deinit();
+     try expect(pool.idle() and pool.available() == pool.total());
+ }
++
++test "an idle page above a running stream's path is not reclaimable: fits, a promise and a run's claim agree" {
++    const a = std.testing.allocator;
++    var pool = try Pool.init(a, 6, 1);
++    defer pool.deinit();
++    const family = try a.create(Family);
++    defer a.destroy(family);
++    family.* = .{ .gpa = a };
++    var store = try radix.Store.init(a, family.snapshots(), radix.pagesOf(Pool, &pool, 1), .{ .page = page, .min_gap = 1, .min_prompt = 0 });
++    store.limit(.{ .pages = 6, .snaps = 8 });
++    try pool.joinReclaim(.{ .ctx = &store, .call = World.reclaim, .frees = World.frees });
++    const xy = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 101, 102, 103, 104, 0 };
++    const xz = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 201, 202, 203, 204, 0 };
++    var path: [3]u32 = undefined;
++    var first: Lease = .{};
++    try pool.promise(&first, 3);
++    try pool.cover(&first, 3, null); // pages 0, 1, 2
++    try expect(store.keep(.of(&xy), 12, null, first.ids.items, &path).held);
++    pool.finish(&first); // X on 0 and 1, Y on 2: the store's alone
++    var running: Lease = .{};
++    try pool.promise(&running, 3);
++    try pool.cover(&running, 3, null); // pages 3, 4, 5: its own copy of X, then Z
++    try expect(store.keep(.of(&xz), 12, null, running.ids.items, &path).held); // X splits off, Y and Z below it
++    try expectEqual(@as(u32, 2), pool.holders(5)); // Z: the running stream's and the store's
++    try expectEqual(@as(usize, 0), pool.available());
++    // Y's page can go; X's two stay while Z, below them, is mapped by a running stream
++    try expectEqual(@as(usize, 1), pool.reclaimable());
++    try expect(pool.fits(1) and !pool.fits(2));
++    try expect(pool.runFits(1) and !pool.runFits(2) and !pool.runFits(3));
++    var later: Lease = .{};
++    try std.testing.expectError(error.LaneMemory, pool.promise(&later, 2)); // refused, as fits said
++    try pool.promise(&later, 1); // Y's page is reclaimed for it
++    try expectEqual(@as(?u32, 2), pool.claimRun(&later, 1));
++    pool.releaseRun(2, 1);
++    pool.finish(&later);
++    pool.finish(&running); // Z idle: X goes once Z does
++    try expectEqual(@as(usize, 3), pool.reclaimable()); // X's two and Z's
++    try expect(pool.runFits(6));
++    try expect(store.reclaim(pool.total()));
++    try expectEqual(pool.total(), pool.available());
++    pool.leaveReclaim(&store);
++    store.deinit();
++    try expect(pool.idle());
++}
+diff --git a/zig/src/core/kv_pool_tail_test.zig b/zig/src/core/kv_pool_tail_test.zig
+index 55d1cc07e..5b91830be 100644
+--- a/zig/src/core/kv_pool_tail_test.zig
++++ b/zig/src/core/kv_pool_tail_test.zig
+@@ -64,7 +64,7 @@ const World = struct {
+         const rules: radix.Rules = .{ .page = 4, .lookahead = 0, .min_gap = 1, .min_prompt = 0 };
+         w.store = try radix.Store.initGroups(testing.allocator, w.f.snapshots(), radix.pagesOf(Pool, &w.pool, page_bytes), rules, .{ .legacy = false, .tails = true }, w.f.hooks());
+         w.store.limit(.{ .pages = pages, .snaps = 4 });
+-        try w.pool.joinReclaim(.{ .ctx = &w.store, .call = reclaim });
++        try w.pool.joinReclaim(.{ .ctx = &w.store, .call = reclaim, .frees = frees });
+     }
+     fn deinit(w: *World) void {
+         w.pool.leaveReclaim(&w.store);
+@@ -72,6 +72,10 @@ const World = struct {
+         expect(w.pool.idle() and w.pool.available() == w.pool.total()) catch @panic("pages left after close");
+         w.pool.deinit();
+     }
++    fn frees(ctx: *anyopaque, out: []bool) void {
++        const s: *radix.Store = @ptrCast(@alignCast(ctx));
++        s.frees(out);
++    }
+     fn reclaim(ctx: *anyopaque, want: usize) bool {
+         const s: *radix.Store = @ptrCast(@alignCast(ctx));
+         return s.reclaim(want);
+diff --git a/zig/src/core/kv_pool_test.zig b/zig/src/core/kv_pool_test.zig
+index 67517ef8e..e59fd1742 100644
+--- a/zig/src/core/kv_pool_test.zig
++++ b/zig/src/core/kv_pool_test.zig
+@@ -325,9 +325,11 @@ test "a promise that does not fit asks the store to reclaim first, and fails onl
+     }
+     p.finish(&a); // the store alone holds three pages
+     try expectEqual(@as(usize, 1), p.available());
++    try expectEqual(@as(usize, 0), p.reclaimable()); // not in the chain yet: no eviction would free them
++    try expect(p.fits(1) and !p.fits(2));
++    try p.joinReclaim(.{ .ctx = &store, .call = Kept.call });
+     try expectEqual(@as(usize, 3), p.reclaimable());
+     try expect(p.fits(4) and !p.fits(5));
+-    try p.joinReclaim(.{ .ctx = &store, .call = Kept.call });
+     var b: Lease = .{};
+     try std.testing.expectError(error.LaneMemory, p.promise(&b, 5));
+     try expectEqual(@as(usize, 0), b.promised);
+@@ -442,9 +444,9 @@ test "runFits counts only the pages a store's eviction frees: a disk read's held
+             while (s.pool.available() < want) s.pool.release(s.held.pop() orelse return false);
+             return true;
+         }
+-        fn frees(ctx: *anyopaque, id: u32) bool {
++        fn frees(ctx: *anyopaque, out: []bool) void {
+             const s: *@This() = @ptrCast(@alignCast(ctx));
+-            return std.mem.indexOfScalar(u32, s.held.items, id) != null;
++            for (s.held.items) |id| out[id] = true;
+         }
+     };
+     var store: Tree = .{ .pool = &p };
+@@ -458,6 +460,8 @@ test "runFits counts only the pages a store's eviction frees: a disk read's held
+     try store.held.append(std.testing.allocator, 2);
+     p.finish(&a); // free: 0; the tree's: 2; the read's: 1
+     try expect(!p.runFits(2)); // no eviction frees page 1
++    try expectEqual(@as(usize, 1), p.reclaimable()); // nor does fits count it
++    try expect(p.fits(2) and !p.fits(3));
+     var b: Lease = .{};
+     try p.promise(&b, 2);
+     try expectEqual(@as(?u32, null), p.claimRun(&b, 2));
+diff --git a/zig/src/core/kv_pool_walk_test.zig b/zig/src/core/kv_pool_walk_test.zig
+index 66053363d..414d67ee6 100644
+--- a/zig/src/core/kv_pool_walk_test.zig
++++ b/zig/src/core/kv_pool_walk_test.zig
+@@ -14,7 +14,7 @@ fn scanned(p: *const kv.Pool) struct { census: kv.Census, reclaimable: usize } {
+     for (p.refs, p.leased) |r, l| {
+         kept += @intFromBool(r > l);
+         leased += @intFromBool(l > 0);
+-        reclaimable += @intFromBool(r == 1 and l == 0);
++        reclaimable += @intFromBool(r == 1 and l == 0 and p.reclaims.n > 0); // with no store, no eviction frees it
+     }
+     return .{ .census = .{ .total = p.total(), .free = p.nfree, .promised = p.promised, .kept = kept, .leased = leased }, .reclaimable = reclaimable };
+ }
+diff --git a/zig/src/core/kv_pool_window_test.zig b/zig/src/core/kv_pool_window_test.zig
+index fb3840243..5a6eda1a8 100644
+--- a/zig/src/core/kv_pool_window_test.zig
++++ b/zig/src/core/kv_pool_window_test.zig
+@@ -17,7 +17,7 @@ const Seen = struct {
+     }
+ };
+ 
+-/// Whether the pool's counts match a scan: free, pending, marked, waiting, leased, kept and the store's alone.
++/// Whether the pool's counts match a scan: free, pending, marked, leased, kept, and the store's alone past the waiting.
+ fn exact(p: *const kv.Pool) bool {
+     var free: usize = 0;
+     var leased: usize = 0;
+@@ -33,16 +33,16 @@ fn exact(p: *const kv.Pool) bool {
+     for (r.pending.items) |id| if (p.refs[id] != 0 or r.token(id) <= r.settled) return false;
+     var marks: usize = 0;
+     var waits: usize = 0;
+-    for (r.tokens.items, r.marked.items) |t, i| {
++    for (r.tokens.items, r.marked.items) |t, id| {
+         marks += @intFromBool(t != 0);
+-        waits += @intFromBool(t > r.settled and p.refs[i] == 1 and p.leased[i] == 0);
++        waits += @intFromBool(t > r.settled and p.refs[id] == 1 and p.leased[id] == 0);
+     }
+     for (r.marked.items, 0..) |id, i| if (r.token(id) == 0 or r.slots.get(id) != i) return false;
+     if (r.slots.count() != r.tokens.items.len or r.tokens.items.len != r.marked.items.len) return false;
+-    if (marks != r.marked.items.len or waits != kv.retirement.waiting(p)) return false;
++    if (marks != r.marked.items.len) return false;
+     if (p.nfree < p.promised) return false;
+     return free == p.nfree and
+-        leased == p.nleased and kept == p.nkept and alone == p.nreclaimable;
++        leased == p.nleased and kept == p.nkept and (if (p.reclaims.n > 0) alone - waits else 0) == p.reclaimable(); // the store frees what it holds
+ }
+ 
+ /// A store that holds pages beside the leases, and lets one go when the pool asks.
+@@ -167,6 +167,8 @@ test "a store page with readers pending is not reclaimable capacity; it is once
+     var l: kv.Lease = .{};
+     try p.promise(&l, 1);
+     const a = try p.take(&l);
++    var store: Store = .{};
++    try p.joinReclaim(.{ .ctx = &store, .call = Store.reclaim });
+     p.retain(a); // the store
+     try kv.retirement.retire(&p, &l, 0, 7);
+     p.finish(&l);
+diff --git a/zig/src/core/kv_reclaim.zig b/zig/src/core/kv_reclaim.zig
+index 5e5d67321..718022874 100644
+--- a/zig/src/core/kv_reclaim.zig
++++ b/zig/src/core/kv_reclaim.zig
+@@ -5,8 +5,9 @@ const std = @import("std");
+ pub const Reclaim = struct {
+     ctx: *anyopaque,
+     call: *const fn (ctx: *anyopaque, want: usize) bool,
+-    /// Whether evicting can free page `id`, one the pool's leases do not map (null: every page it alone holds).
+-    frees: ?*const fn (ctx: *anyopaque, id: u32) bool = null,
++    /// Sets `out[id]` for each page its evictions can free, as `call` reaches them, and clears it for each other page
++    /// it holds (null: every page counts, as if it held them all). `out` is indexed by page id.
++    frees: ?*const fn (ctx: *anyopaque, out: []bool) void = null,
+ };
+ 
+ /// Stores one pool asks at most: a family's prompt store today, room for a drafter's and a second family's (P8).
+diff --git a/zig/src/core/prompt_cache.zig b/zig/src/core/prompt_cache.zig
+index d13e25e35..e526385ee 100644
+--- a/zig/src/core/prompt_cache.zig
++++ b/zig/src/core/prompt_cache.zig
+@@ -31,6 +31,8 @@ pub const Snapshots = struct {
+         /// Make the live state `saved`'s: the next prompt chunk starts at its position.
+         restore: *const fn (ptr: *anyopaque, owner: ?*anyopaque, saved: Saved) anyerror!void,
+         drop: *const fn (ptr: *anyopaque, saved: Saved) void,
++        /// The pool pages a kept state holds itself, which its `drop` releases (null: none).
++        pages: ?*const fn (ptr: *anyopaque, saved: Saved) []const u32 = null,
+         /// The storage a kept state holds: new storage up to `bytes`, or the spare storage it took (null: `bytes`).
+         charged: ?*const fn (ptr: *anyopaque, saved: Saved) u64 = null,
+         /// Free storage the family keeps for later saves, inside the budget (null: none).
+diff --git a/zig/src/core/prompt_radix.zig b/zig/src/core/prompt_radix.zig
+index f6eb13298..333d6aedf 100644
+--- a/zig/src/core/prompt_radix.zig
++++ b/zig/src/core/prompt_radix.zig
+@@ -676,16 +676,22 @@ pub const Store = struct {
+     pub fn reclaim(s: *Store, want: usize) bool {
+         const pages = s.tree.pages;
+         // parts and tails first: their path may be in use
+-        if (s.decl.specs.len > 0 or s.tails) while (pages.vtable.available(pages.ptr) < want) {
++        if (s.partsFirst()) while (pages.vtable.available(pages.ptr) < want) {
+             s.tree.evictAt(evict_mod.partVictim(&s.tree) orelse break);
+         };
+         while (pages.vtable.available(pages.ptr) < want) if (!s.tree.evictLeaf()) return false;
+         return true;
+     }
+ 
+-    /// Whether evicting can free page `id`: one the tree holds (not a disk read's, which holds it until the tree takes it).
+-    pub fn frees(s: *const Store, id: u32) bool {
+-        return s.tree.holds.contains(id);
++    /// Flags the pages `reclaim` can free (Reclaim.frees): the tree's, never a disk read's it holds until the tree takes
++    /// it, nor one a pinned node or a running stream's path keeps.
++    pub fn frees(s: *const Store, out: []bool) void {
++        s.tree.frees(out, s.partsFirst());
++    }
++
++    /// Whether `reclaim` evicts parts and tails before leaves.
++    fn partsFirst(s: *const Store) bool {
++        return s.decl.specs.len > 0 or s.tails;
+     }
+ 
+     /// One log line after a prompt pass: where it resumed, how many states it kept, and what the tree holds.
+diff --git a/zig/src/core/prompt_radix_evict.zig b/zig/src/core/prompt_radix_evict.zig
+index 52f952578..790ca5b1d 100644
+--- a/zig/src/core/prompt_radix_evict.zig
++++ b/zig/src/core/prompt_radix_evict.zig
+@@ -96,12 +96,8 @@ const Parts = struct {
+         if (p.frees(e) and (p.best == null or worse(e, p.best.?.entry()))) p.best = f;
+     }
+ 
+-    /// Whether `e` has a part or tail page only the store holds.
+     fn frees(p: *const Parts, e: *const Entry) bool {
+-        const pages = p.t.pages;
+-        for (e.parts) |part| for (part.ids) |id| if (pages.vtable.holders(pages.ptr, id) == 1) return true;
+-        if (e.tail) |tl| for (tl.ids) |id| if (pages.vtable.holders(pages.ptr, id) == 1) return true;
+-        return false;
++        return p.t.soleHeld(e);
+     }
+ };
+ 
+diff --git a/zig/src/core/prompt_radix_tree.zig b/zig/src/core/prompt_radix_tree.zig
+index e61737cbd..019fa00e2 100644
+--- a/zig/src/core/prompt_radix_tree.zig
++++ b/zig/src/core/prompt_radix_tree.zig
+@@ -445,8 +445,8 @@ pub const Tree = struct {
+         const e = n.entry orelse return;
+         std.debug.assert(n.pins == 0); // a keep or a restore in progress
+         t.spillOne(n);
++        n.entry = null; // out of the tree before its pages go: a release's notice may walk the tree (`frees`)
+         t.dropEntry(e);
+-        n.entry = null;
+         t.snaps -= 1;
+         t.counts.evicted += 1;
+         t.prune(n);
+@@ -529,12 +529,60 @@ pub const Tree = struct {
+     }
+ 
+     fn weakestLeaf(t: *const Tree, n: *Node, best: *?*Node) void {
+-        // the root is a leaf only for its tails' pages (a state below the first page holds none: evicting it frees none)
+-        const leaf = n.parent != null or for (n.tails.items) |e| {
++        if (isLeaf(n) and n.kids.items.len == 0 and n.pins == 0 and t.idle(n) and (best.* == null or lessValuable(n, best.*.?))) best.* = n;
++        for (n.kids.items) |k| t.weakestLeaf(k, best);
++    }
++
++    /// Sets `out[id]` for each page Store.reclaim's evictions free when they run to the end, and clears it for each
++    /// other page the tree's states hold. A state goes when partVictim takes it (`parts_first`, a part or tail page
++    /// the tree alone holds) or evictLeaf does (an unpinned leaf nobody else holds, once its kids went); a node goes
++    /// once its kids and states have, so an idle page above a running stream's or a pinned node never counts. A page
++    /// named twice is set only when every name of it goes: one pass sets, the next clears.
++    pub fn frees(t: *const Tree, out: []bool, parts_first: bool) void {
++        _ = t.mark(t.root, out, parts_first, true);
++        _ = t.mark(t.root, out, parts_first, false);
++    }
++
++    /// One pass of `frees` over `n` and below it, setting the names that go (`set`) or clearing the rest; whether
++    /// `n` leaves the tree.
++    fn mark(t: *const Tree, n: *const Node, out: []bool, parts_first: bool, set: bool) bool {
++        var kids = true;
++        for (n.kids.items) |k| kids = t.mark(k, out, parts_first, set) and kids;
++        const leaf = n.pins == 0 and kids and isLeaf(n) and t.idle(n);
++        var states = true;
++        if (n.entry) |*e| states = t.markState(e, n.pins == 0 and (leaf or (parts_first and t.soleHeld(e))), out, set) and states;
++        for (n.tails.items) |*e| states = t.markState(e, n.pins == 0 and (leaf or (parts_first and t.soleHeld(e))), out, set) and states;
++        // a prune takes it after an eviction at or below it; a bare leaf only evictLeaf takes (a failed keep's path)
++        const pruned = n.kids.items.len > 0 or n.entry != null or n.tails.items.len > 0;
++        const gone = n.pins == 0 and kids and states and (leaf or pruned);
++        for (n.pages) |id| flag(out, id, gone, set);
++        return gone;
++    }
++
++    fn markState(t: *const Tree, e: *const Entry, goes: bool, out: []bool, set: bool) bool {
++        for (e.parts) |part| for (part.ids) |id| flag(out, id, goes, set);
++        if (e.tail) |tl| for (tl.ids) |id| flag(out, id, goes, set);
++        if (e.saved) |saved| if (t.family.vtable.pages) |own| for (own(t.family.ptr, saved)) |id| flag(out, id, goes, set);
++        return goes;
++    }
++
++    fn flag(out: []bool, id: u32, goes: bool, set: bool) void {
++        if (goes == set) out[id] = set;
++    }
++
++    /// Whether `e` has a part or tail page the tree alone holds: partVictim's choice.
++    pub fn soleHeld(t: *const Tree, e: *const Entry) bool {
++        for (e.parts) |part| for (part.ids) |id| if (t.pages.vtable.holders(t.pages.ptr, id) == 1) return true;
++        if (e.tail) |tl| for (tl.ids) |id| if (t.pages.vtable.holders(t.pages.ptr, id) == 1) return true;
++        return false;
++    }
++
++    /// Whether `n` counts as a leaf once its kids are gone: any node but the root, which only for its tails' pages (a
++    /// state below the first page holds none: evicting it frees none).
++    fn isLeaf(n: *const Node) bool {
++        return n.parent != null or for (n.tails.items) |e| {
+             if (e.tail.?.ids.len > 0) break true;
+         } else false;
+-        if (leaf and n.kids.items.len == 0 and n.pins == 0 and t.idle(n) and (best.* == null or lessValuable(n, best.*.?))) best.* = n;
+-        for (n.kids.items) |k| t.weakestLeaf(k, best);
+     }
+ 
+     /// Evicts the least valuable leaf nobody holds; false when there is none.
+diff --git a/zig/src/families/dory/cuda_native.zig b/zig/src/families/dory/cuda_native.zig
+index 032c30d5b..717aa95ed 100644
+--- a/zig/src/families/dory/cuda_native.zig
++++ b/zig/src/families/dory/cuda_native.zig
+@@ -199,6 +199,12 @@ pub fn snap_drop(ptr: *anyopaque, saved: *anyopaque) void {
+     dory(ptr).dropState(@ptrCast(@alignCast(saved)));
+ }
+ 
++/// The pool pages a kept state's rings hold (TF_KV_SHARE), which snap_drop releases.
++pub fn snap_pages(_: *anyopaque, saved: *anyopaque) []const u32 {
++    const k: *const snap.Saved = @ptrCast(@alignCast(saved));
++    return k.blob;
++}
++
+ /// A request or load this engine refuses, in words; null: none of its own.
+ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+     return switch (err) {
+diff --git a/zig/src/families/kolibri1/native.zig b/zig/src/families/kolibri1/native.zig
+index fb0c18d44..87e75cd31 100644
+--- a/zig/src/families/kolibri1/native.zig
++++ b/zig/src/families/kolibri1/native.zig
+@@ -221,6 +221,12 @@ pub fn snap_drop(ptr: *anyopaque, saved: *anyopaque) void {
+     kolibri(ptr).dropState(@ptrCast(@alignCast(saved)));
+ }
+ 
++/// The pool pages a kept state's rings hold (TF_KV_SHARE), which snap_drop releases.
++pub fn snap_pages(_: *anyopaque, saved: *anyopaque) []const u32 {
++    const k: *const snap.Saved = @ptrCast(@alignCast(saved));
++    return k.blob;
++}
++
+ /// A request or load this engine refuses, in words; null: none of its own.
+ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+     return switch (err) {
+diff --git a/zig/src/families/qwen3_5/cuda_prefix.zig b/zig/src/families/qwen3_5/cuda_prefix.zig
+index ea5be00ce..b36a2aff0 100644
+--- a/zig/src/families/qwen3_5/cuda_prefix.zig
++++ b/zig/src/families/qwen3_5/cuda_prefix.zig
+@@ -102,9 +102,9 @@ pub const Prefix = struct {
+         return x.store.reclaim(want);
+     }
+ 
+-    fn frees(ctx: *anyopaque, id: u32) bool {
++    fn frees(ctx: *anyopaque, out: []bool) void {
+         const x: *Prefix = @ptrCast(@alignCast(ctx));
+-        return x.store.frees(id);
++        x.store.frees(out);
+     }
+ 
+     /// Before a pass: the deepest kept boundary (pages in `adopt`, state in `owner.pending`) and the marks to keep.
+diff --git a/zig/src/families/spark25/native.zig b/zig/src/families/spark25/native.zig
+index deb0ec3fe..e2ba26c05 100644
+--- a/zig/src/families/spark25/native.zig
++++ b/zig/src/families/spark25/native.zig
+@@ -187,6 +187,12 @@ pub fn snap_drop(ptr: *anyopaque, saved: *anyopaque) void {
+     spark(ptr).dropState(@ptrCast(@alignCast(saved)));
+ }
+ 
++/// The pool pages a kept state's rings hold (TF_KV_SHARE), which snap_drop releases.
++pub fn snap_pages(_: *anyopaque, saved: *anyopaque) []const u32 {
++    const k: *const snap.Saved = @ptrCast(@alignCast(saved));
++    return k.blob;
++}
++
+ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+     return switch (err) {
+         error.PastContext => "the prompt and its reply exceed this server's context window: shorten it or lower max_tokens",
+diff --git a/zig/src/native/cuda_prompt_pages.zig b/zig/src/native/cuda_prompt_pages.zig
+index 64374ec31..a631d1efc 100644
+--- a/zig/src/native/cuda_prompt_pages.zig
++++ b/zig/src/native/cuda_prompt_pages.zig
+@@ -136,8 +136,8 @@ pub const Adapter = struct {
+         return of(ctx).store.reclaim(want);
+     }
+ 
+-    fn frees(ctx: *anyopaque, id: u32) bool {
+-        return of(ctx).store.frees(id);
++    fn frees(ctx: *anyopaque, out: []bool) void {
++        of(ctx).store.frees(out);
+     }
+ 
+     fn begin(ctx: *anyopaque, q: hooks.Query, history_len: u32, shared: []const u32, owner: *anyopaque, adopt: *std.ArrayList(u32)) anyerror!hooks.Plan {
+diff --git a/zig/src/native/cuda_snaps.zig b/zig/src/native/cuda_snaps.zig
+index 7e8382f68..371619d75 100644
+--- a/zig/src/native/cuda_snaps.zig
++++ b/zig/src/native/cuda_snaps.zig
+@@ -78,6 +78,7 @@ pub fn Snaps(comptime F: type, comptime image: ?*const api.prompt_cache.rows.Ima
+             .save = F.snap_save,
+             .restore = F.snap_restore,
+             .drop = F.snap_drop,
++            .pages = if (@hasDecl(F, "snap_pages")) F.snap_pages else null,
+             .rows = image,
+             .charged = if (@hasDecl(F, "snap_charged")) F.snap_charged else null,
+             .spare = if (@hasDecl(F, "snap_spare")) F.snap_spare else null,

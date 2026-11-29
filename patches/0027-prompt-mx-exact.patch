@@ -1,0 +1,667 @@
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 0e7c47047..f0ed2e57a 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -568,6 +568,7 @@ reports the setting's own value, does not count as logging.
+ | `TF_FLASHNEXT_PROMPT_BF16` | release, tool, test | other |
+ | `TF_FLASHNEXT_PROMPT_EXPERT_TILE` | release, tool, test | other |
+ | `TF_FLASHNEXT_PROMPT_MX128` | release, tool, test | other |
++| `TF_FLASHNEXT_PROMPT_MX_EXACT` | release, tool, test | other |
+ | `TF_FLASHNEXT_READOUT_FUSED` | release, tool, test | other |
+ | `TF_FLASHNEXT_READOUT_ROWS` | release, tool, test | other |
+ | `TF_FLASHNEXT_REPEAT` | release, tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 4e35e7fb3..dd8686fa1 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -223,6 +223,7 @@ stops the start with the variable, the supplied text and the accepted forms.
+ | Variable | Accepted explicit value |
+ | --- | --- |
+ | `TF_FLASHNEXT_PROMPT_BF16` | Exactly `0` or `1`; default on |
++| `TF_FLASHNEXT_PROMPT_MX_EXACT` | Exactly `0` or `1`; default off. `1` runs the wide MXFP8 projections of a prompt pass (as wide as `TF_FLASHNEXT_PROMPT_MX128` sets, default 1,024 columns) on a 128 by 128 tile that adds in the same order as the exact kernels, so every output keeps their bits. Calls of 128 rows or fewer, and weights the exact kernels split along their inputs, stay on the exact kernels, where that tile is slower. Off, those projections take the faster tile that rounds differently |
+ | `TF_FLASHNEXT_WINDOW_GRAPH` | Exactly `0` or `1`; default on |
+ | `TF_FLASHNEXT_WINDOW_GRAPH_PARITY` | Exactly `0` or `1`; default off. For one stream, `1` keeps CUDA graphs for both sequence-state/draft-spare pointer orientations, avoiding recapture after whole-window accepts |
+ | `TF_FLASHNEXT_LANE_PARTS` | Exactly `0` or `1`; default on |
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index 850476a36..49d01cb11 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -156,6 +156,9 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
+     const tfq3_run = b.addRunArtifact(runner_exe);
+     tfq3_run.addArg("tfq3-contract");
+     b.step("tfq3-contract", "TFQ3 serial rows equal every decode and prefill width").dependOn(&tfq3_run.step);
++    const mx_exact = b.addRunArtifact(runner_exe);
++    mx_exact.addArg("qmmf-prompt-mx-exact");
++    b.step("qmmf-prompt-mx-exact", "MXFP8 prompt tiles against the exact lane on the GPU: differing bits and median times").dependOn(&mx_exact.step);
+     const tfq3_limits = b.addRunArtifact(runner_exe);
+     tfq3_limits.addArgs(&.{ "kernel-contract", "tfq3" });
+     b.step("tfq3-contract-limits", "TFQ3 launch resources against the compiled CUDA images").dependOn(&tfq3_limits.step);
+diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
+index e9feed7b8..618ffa4b8 100644
+--- a/zig/kernels/cuda/qmmf.cu
++++ b/zig/kernels/cuda/qmmf.cu
+@@ -390,15 +390,22 @@ template __global__ void reduce_kernel<false>(const float* __restrict__, void* _
+ // instructions over the whole of K. Rows are summed in the same order whatever the chunk holds (a row's bits do not
+ // depend on M or on the tile it falls in), but they are not the exact kernels' bits; callers gate it (TF_FLASHNEXT_PROMPT_MX128).
+ // Two stages and two blocks an SM: one block's output stores and pipeline fill overlap the other's K loop.
+-template <int BM, int BN, int WM, int WN, int STAGES, bool F32>
++//
++// EXACT: the same tile in qmmf_body's MXFP8 order instead (TF_FLASHNEXT_PROMPT_MX_EXACT), so every output has the exact
++// kernels' bits. Each 32-input block of K is d = mma(a1, b1, mma0(a0, b0)) on the unscaled e4m3 codes, then
++// acc = fmaf(d, 2^e, acc); K slices of SK groups each start acc at zero and meet left to right, ((s0 + s1) + s2) ...,
++// as the fused, cluster and reduce forms all add them; the tensor scale multiplies the sum once. SPLIT holds the
++// slices' running sum, a second accumulator set, so that form takes 16 warps of 32 x 32 and one block an SM.
++template <int BM, int BN, int WM, int WN, int STAGES, bool F32, bool EXACT = false, bool SPLIT = false>
+ __device__ __forceinline__ void prompt_mx_body(
+         const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
+-        float scale, void* __restrict__ out, int M, int N, int K, int npad, int ldx, int group) {
++        float scale, void* __restrict__ out, int M, int N, int K, int SK, int npad, int ldx, int group) {
++    static_assert(EXACT || !SPLIT, "only the exact order keeps K slices");
+     using T = Tile<MXFP8, BM, BN, WM, WN, STAGES>;
+     extern __shared__ __align__(128) unsigned char buf[];
+     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+     const int wm = warp / WN, wn = warp % WN;
+-    const int KG = K / GS;
++    const int KG = K / GS, slice_groups = KG / SK;
+     const int2 at = tile_of(blockIdx.x, M, N, BM, BN, group);
+     const int m0 = at.x, n0 = at.y;
+ 
+@@ -432,12 +439,26 @@ __device__ __forceinline__ void prompt_mx_body(
+         for (int j = 0; j < T::NT; ++j)
+ #pragma unroll
+             for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
++    float tot[SPLIT ? T::MT : 1][SPLIT ? T::NT : 1][4];
+ #pragma unroll
+     for (int s = 0; s < STAGES - 1; ++s) {
+         if (s < KG) load(s, s);
+         commit();
+     }
+     for (int g = 0; g < KG; ++g) {
++        if constexpr (SPLIT) {
++            if (g > 0 && g % slice_groups == 0) {
++#pragma unroll
++                for (int i = 0; i < T::MT; ++i)
++#pragma unroll
++                    for (int j = 0; j < T::NT; ++j)
++#pragma unroll
++                        for (int e = 0; e < 4; ++e) {
++                            tot[i][j][e] = g == slice_groups ? acc[i][j][e] : tot[i][j][e] + acc[i][j][e];
++                            acc[i][j][e] = 0.0f;
++                        }
++            }
++        }
+         wait<STAGES - 2>();
+         __syncthreads();
+         if (g + STAGES - 1 < KG) load((g + STAGES - 1) % STAGES, g + STAGES - 1);
+@@ -445,6 +466,42 @@ __device__ __forceinline__ void prompt_mx_body(
+         const unsigned char* p = stage(g % STAGES);
+         const unsigned char* pw = p + T::X;
+         const uint8_t* ps = p + T::X + T::W;
++        if constexpr (EXACT) {
++            // per 32-input block: the warp's A fragments for its two k16 steps, then each n8 tile's codes and scales
++#pragma unroll 1
++            for (int blk = 0; blk < 2; ++blk) {
++                uint32_t a[T::MT][2][4];
++#pragma unroll
++                for (int i = 0; i < T::MT; ++i)
++#pragma unroll
++                    for (int h = 0; h < 2; ++h) {
++                        const int r = wm * (BM / WM) + i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
++                        const int ch = (blk * 2 + h) * 2 + (lane >> 4);
++                        ldmatrix4(a[i][h], p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16);
++                    }
++#pragma unroll
++                for (int j = 0; j < T::NT; ++j) {
++                    const int jj = wn * T::NT + j;
++                    const int col = wn * (BN / WN) + j * 8 + (lane & 3) * 2;
++                    const uint2 word = reinterpret_cast<const uint2*>(pw)[(jj * 32 + lane) * 2 + blk];
++                    // col's two block bytes, then col + 1's, in that column's 64-column tile
++                    const uint32_t v = *reinterpret_cast<const uint32_t*>(ps + (col >> 6) * 128 + (col & 63) * 2);
++                    const float s0 = e8m0f(static_cast<uint8_t>(v >> (8 * blk)));
++                    const float s1 = e8m0f(static_cast<uint8_t>(v >> (16 + 8 * blk)));
++                    const uint32_t b0 = fp8pair(word.x & 0xFFFFu), b1 = fp8pair(word.x >> 16);
++                    const uint32_t b2 = fp8pair(word.y & 0xFFFFu), b3 = fp8pair(word.y >> 16);
++#pragma unroll
++                    for (int i = 0; i < T::MT; ++i) {
++                        float d[4];
++                        mma0(d, a[i][0], b0, b1);
++                        mma(d, a[i][1], b2, b3);
++#pragma unroll
++                        for (int e = 0; e < 4; ++e) acc[i][j][e] = __fmaf_rn(d[e], (e & 1) ? s1 : s0, acc[i][j][e]);
++                    }
++                }
++            }
++            continue;
++        }
+         uint4 wq[T::NT];
+         uint32_t sv[T::NT][2];
+ #pragma unroll
+@@ -480,6 +537,16 @@ __device__ __forceinline__ void prompt_mx_body(
+         }
+     }
+     wait<0>();
++    if constexpr (SPLIT) {
++        if (SK > 1) {
++#pragma unroll
++            for (int i = 0; i < T::MT; ++i)
++#pragma unroll
++                for (int j = 0; j < T::NT; ++j)
++#pragma unroll
++                    for (int e = 0; e < 4; ++e) acc[i][j][e] = tot[i][j][e] + acc[i][j][e];
++        }
++    }
+ #pragma unroll
+     for (int i = 0; i < T::MT; ++i)
+ #pragma unroll
+@@ -513,7 +580,7 @@ __device__ __forceinline__ void prompt_mx_body(
+     extern "C" __global__ void __launch_bounds__(WM * WN * 32, MINB) ENTRY(                                            \
+         const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,     \
+         float scale, void* __restrict__ out, int M, int N, int K, int npad, int ldx, int group) {                      \
+-        tf_qmmf::prompt_mx_body<BM, BN, WM, WN, ST, F32>(x, w, bs, scale, out, M, N, K, npad, ldx, group);            \
++        tf_qmmf::prompt_mx_body<BM, BN, WM, WN, ST, F32>(x, w, bs, scale, out, M, N, K, 1, npad, ldx, group);         \
+     }
+ 
+ // Names the Zig launcher loads (qmmf.zig Lane.prompt_mx): block rows x columns, warps, stages, bf16 or fp32 out, blocks an SM.
+@@ -525,6 +592,22 @@ TF_PROMPT_MX(tf_qmmf_prompt_mx64_bf16, 64, 64, 1, 4, 4, false, 2)
+ TF_PROMPT_MX(tf_qmmf_prompt_mx64_f32, 64, 64, 1, 4, 4, true, 2)
+ #undef TF_PROMPT_MX
+ 
++#define TF_PROMPT_MXE(ENTRY, WM, ST, F32, SPLIT, MINB)                                                                 \
++    extern "C" __global__ void __launch_bounds__(WM * 4 * 32, MINB) ENTRY(                                             \
++        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,     \
++        float scale, void* __restrict__ out, int M, int N, int K, int SK, int npad, int ldx, int group) {              \
++        tf_qmmf::prompt_mx_body<128, 128, WM, 4, ST, F32, true, SPLIT>(x, w, bs, scale, out, M, N, K, SK, npad, ldx,  \
++                                                                       group);                                         \
++    }
++
++// The exact-order tile (qmmf.zig Lane.prompt_mxe): one K slice on eight warps, two stages, two blocks an SM; K slices on
++// sixteen warps, three stages, one block an SM. Both are 128 x 128 and take the weight's slices(w) as SK.
++TF_PROMPT_MXE(tf_qmmf_prompt_mxe_bf16, 2, 2, false, false, 2)
++TF_PROMPT_MXE(tf_qmmf_prompt_mxe_f32, 2, 2, true, false, 2)
++TF_PROMPT_MXE(tf_qmmf_prompt_mxe_split_bf16, 4, 3, false, true, 1)
++TF_PROMPT_MXE(tf_qmmf_prompt_mxe_split_f32, 4, 3, true, true, 1)
++#undef TF_PROMPT_MXE
++
+ #if defined(TF_NATIVE_FP_DECODE)
+ // tf-cuda-test native-fp: e2m1_pairs == fp4pair on all words, codes x e4m3 scales; out: misses, first, checks
+ extern "C" __global__ void tf_qmmf_native_fp4_check(unsigned long long* __restrict__ out) {
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index bd71fd237..9ba095ed5 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -165,6 +165,10 @@ pub const prompt_mx_shared: u32 = 2 * ((128 * 128 + 128 * group + 128 * 2 + 127)
+ /// Its short-call form (64 x 64 blocks, four stages; the same bits): calls of prompt_mx_small_rows rows or fewer.
+ pub const prompt_mx64_shared: u32 = 4 * ((64 * 128 + 64 * group + 64 * 2 + 127) / 128 * 128);
+ pub const prompt_mx_small_rows: usize = 128;
++/// The exact-order MXFP8 prompt tile (TF_FLASHNEXT_PROMPT_MX_EXACT): one K slice takes the relaxed tile's two stages and
++/// two blocks an SM; K slices take three stages and one block of sixteen warps.
++pub const prompt_mxe_shared: u32 = prompt_mx_shared;
++pub const prompt_mxe_split_shared: u32 = 3 * ((128 * 128 + 128 * group + 128 * 2 + 127) / 128 * 128);
+ 
+ pub fn promptK32Symbol(comptime out: Out) [:0]const u8 {
+     return std.fmt.comptimePrint("_ZN7tf_qmmf22qmmf_prompt_k32_kernelILb{d}EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", .{@intFromBool(out == .f32)});
+@@ -204,6 +208,8 @@ pub const Lane = struct {
+     prompt_mx: ?[2][2]Function = null, // Out, then 128 x 128 / 64 x 64: the relaxed MXFP8 prompt tile, loadPromptMx() fills it
+     // the narrowest MXFP8 projection that tile takes: by the weight's width alone, so a row's bits never depend on its chunk
+     prompt_mx_min: usize = 0,
++    prompt_mxe: ?[2][2]Function = null, // Out, then one K slice / K slices: the exact-order tile, loadPromptMx() fills it
++    prompt_mx_exact: bool = false, // prompt calls take the exact-order tile rather than the relaxed one
+     clusters: bool, // sm_90 on: slices meet in a cluster's shared memory
+     pdl: bool = false, // decode launches dependent (qmmf_kernel waits after its weight loads); weights fixed after load
+ 
+@@ -271,18 +277,24 @@ pub const Lane = struct {
+         l.prompt_sms = @intCast(@max(sms, 1));
+     }
+ 
+-    /// The relaxed MXFP8 prompt tile (qmmf.cu prompt_mx_body) for MXFP8 weights `min_n` columns wide or more; 0: not loaded.
+-    /// Only families whose prompt passes may leave the exact kernels' bits call this.
+-    pub fn loadPromptMx(l: *Lane, min_n: usize) !void {
++    /// The MXFP8 prompt tiles (qmmf.cu prompt_mx_body) for MXFP8 weights `min_n` columns wide or more; 0: not loaded.
++    /// `exact`: prompt calls take the exact-order tile (the exact kernels' bits), else the relaxed one, which only families
++    /// whose prompt passes may leave those bits ask for. Both sets load either way.
++    pub fn loadPromptMx(l: *Lane, min_n: usize, exact: bool) !void {
+         if (min_n == 0) return;
+-        var mx: [2][2]Function = undefined;
+-        const names = [2][2][:0]const u8{ .{ "tf_qmmf_prompt_mx_bf16", "tf_qmmf_prompt_mx64_bf16" }, .{ "tf_qmmf_prompt_mx_f32", "tf_qmmf_prompt_mx64_f32" } };
+-        for (&mx, names) |*pair, pn| for (pair, pn, [2]u32{ prompt_mx_shared, prompt_mx64_shared }) |*f, name, bytes| {
+-            f.* = try l.mod.function(name);
+-            try f.allowDynamicShared(bytes);
+-        };
+-        l.prompt_mx = mx;
++        l.prompt_mx = try loadPromptMxSet(l.mod, .{ .{ "tf_qmmf_prompt_mx_bf16", "tf_qmmf_prompt_mx64_bf16" }, .{ "tf_qmmf_prompt_mx_f32", "tf_qmmf_prompt_mx64_f32" } }, .{ prompt_mx_shared, prompt_mx64_shared });
++        l.prompt_mxe = try loadPromptMxSet(l.mod, .{ .{ "tf_qmmf_prompt_mxe_bf16", "tf_qmmf_prompt_mxe_split_bf16" }, .{ "tf_qmmf_prompt_mxe_f32", "tf_qmmf_prompt_mxe_split_f32" } }, .{ prompt_mxe_shared, prompt_mxe_split_shared });
+         l.prompt_mx_min = min_n;
++        l.prompt_mx_exact = exact;
++    }
++
++    fn loadPromptMxSet(mod: Module, names: [2][2][:0]const u8, bytes: [2]u32) ![2][2]Function {
++        var set: [2][2]Function = undefined;
++        for (&set, names) |*pair, pn| for (pair, pn, bytes) |*f, name, b| {
++            f.* = try mod.function(name);
++            try f.allowDynamicShared(b);
++        };
++        return set;
+     }
+ 
+     pub fn unload(l: *Lane) void {
+@@ -315,22 +327,41 @@ pub const Lane = struct {
+             2 * promptBlocks(m, w.n) > l.prompt_sms;
+     }
+ 
+-    /// Whether a prompt pass's call takes the relaxed MXFP8 tile: loaded, and an MXFP8 weight `prompt_mx_min` wide or more.
+-    pub fn takesPromptMx(l: Lane, w: Weight) bool {
++    /// Whether a prompt pass's call of `m` rows takes an MXFP8 prompt tile: loaded, an MXFP8 weight `prompt_mx_min` wide or
++    /// more and, for the exact-order tile, over prompt_mx_small_rows rows and a weight of one K slice. Shorter calls and
++    /// sliced weights stay on the exact lane, same bits: on a GB10 the sliced form (16 warps, one block per SM) ran 4 to 35%
++    /// behind the lane, while one slice ran 14 to 16% ahead of it (qmmf-prompt-mx-exact, 1,024 and 3,072 rows).
++    pub fn takesPromptMx(l: Lane, w: Weight, m: usize) bool {
++        if (l.prompt_mx_exact and (m <= prompt_mx_small_rows or slices(w) > 1)) return false;
+         return l.prompt_mx != null and l.prompt_mx_min != 0 and w.mode == .mxfp8 and w.n >= l.prompt_mx_min;
+     }
+ 
+-    /// y [m, n] = x times an MXFP8 weight on the 128 x 128 prompt tile whose block scales ride in the B fragment: one fp32
+-    /// chain over K, no K slices, written as `out` says. Not the exact kernels' bits (takesPromptMx gates it).
++    /// y [m, n] = x times an MXFP8 weight on a 128 x 128 prompt tile, written as `out` says: the exact-order tile when
++    /// loaded so, else the relaxed one whose block scales ride in the B fragment (one fp32 chain over K, no K slices; not
++    /// the exact kernels' bits, takesPromptMx gates it).
+     pub fn matmulPromptMx(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, out: Out) !void {
++        if (l.prompt_mx_exact) return l.matmulPromptMxExact(s, x, ldx, m, w, y, out);
+         return l.matmulPromptMxTile(s, x, ldx, m, w, y, out, m <= prompt_mx_small_rows);
+     }
+ 
+-    /// matmulPromptMx on the 128 x 128 tile or (`small`) its 64 x 64 form: the same bits either way.
++    /// The relaxed tile on 128 x 128 blocks or (`small`) its 64 x 64 form: the same bits either way.
+     pub fn matmulPromptMxTile(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, out: Out, small: bool) !void {
+         const fns = l.prompt_mx orelse return error.PromptTileUnavailable;
+-        if (w.mode != .mxfp8) return error.PromptTileUnavailable;
+         const tile: usize = if (small) 64 else 128;
++        try launchPromptMx(s, fns[@backingInt(out)][@intFromBool(small)], tile, if (small) 128 else 256, if (small) prompt_mx64_shared else prompt_mx_shared, x, ldx, m, w, y, null);
++    }
++
++    /// The exact-order tile at any rows: matmulOut's bits for every output, the weight's K slices summed as its lane sums them.
++    pub fn matmulPromptMxExact(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, out: Out) !void {
++        const fns = l.prompt_mxe orelse return error.PromptTileUnavailable;
++        const sk = slices(w);
++        const split = sk > 1;
++        try launchPromptMx(s, fns[@backingInt(out)][@intFromBool(split)], 128, if (split) 512 else 256, if (split) prompt_mxe_split_shared else prompt_mxe_shared, x, ldx, m, w, y, sk);
++    }
++
++    /// One prompt tile launch; `sk` is passed only to the exact-order tile.
++    fn launchPromptMx(s: Stream, f: Function, tile: usize, block: u32, shared: u32, x: u64, ldx: usize, m: usize, w: Weight, y: u64, sk: ?u32) !void {
++        if (w.mode != .mxfp8) return error.PromptTileUnavailable;
+         const rows_t = (m + tile - 1) / tile;
+         const band = @max(1, @min(rows_t, (12 << 20) / (tile * w.k * 2)));
+         var args: launch_.Args = .{};
+@@ -342,13 +373,14 @@ pub const Lane = struct {
+         args.add(@as(i32, @intCast(m)));
+         args.add(@as(i32, @intCast(w.n)));
+         args.add(@as(i32, @intCast(w.k)));
++        if (sk) |v| args.add(@as(i32, @intCast(v)));
+         args.add(@as(i32, @intCast(w.npad)));
+         args.add(@as(i32, @intCast(if (m == 1) w.k else ldx)));
+         args.add(@as(i32, @intCast(band)));
+-        try launch_.launch(fns[@backingInt(out)][@intFromBool(small)], .{
++        try launch_.launch(f, .{
+             .grid = .{ .x = @intCast(rows_t * ((w.n + tile - 1) / tile)), .y = 1, .z = 1 },
+-            .block = .{ .x = if (small) 128 else 256, .y = 1, .z = 1 },
+-            .shared = if (small) prompt_mx64_shared else prompt_mx_shared,
++            .block = .{ .x = block, .y = 1, .z = 1 },
++            .shared = shared,
+         }, s, &args);
+     }
+ 
+@@ -474,6 +506,9 @@ test "the relaxed MXFP8 prompt tile's two stages fit two blocks in an SM" {
+     try std.testing.expectEqual(@as(u32, 49664), prompt_mx_shared);
+     try std.testing.expect(2 * prompt_mx_shared <= 100 * 1024);
+     try std.testing.expectEqual(@as(u32, 49664), prompt_mx64_shared);
++    // the exact-order tile's K-slice form: three stages for its one block an SM, under the 99 KiB a block may take
++    try std.testing.expectEqual(@as(u32, 74496), prompt_mxe_split_shared);
++    try std.testing.expect(prompt_mxe_split_shared <= 99 * 1024);
+ }
+ 
+ test "instance names are qmmf.cu's" {
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index 2b44991c0..c38e204e9 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -44,6 +44,7 @@ pub const Forms = struct {
+     fact_rows: usize = 64, // TF_FLASHNEXT_FACT_ROWS (maxInt: never)
+     readout_fused: bool = true, // TF_FLASHNEXT_READOUT_FUSED
+     mx_min_n: usize = 1024, // TF_FLASHNEXT_PROMPT_MX128 (0: the exact kernels in prompt passes too)
++    mx_exact: bool = false, // TF_FLASHNEXT_PROMPT_MX_EXACT: those projections on the exact-order tile, the exact kernels' bits
+ 
+     pub fn resolve() Forms {
+         return .{
+@@ -55,6 +56,7 @@ pub const Forms = struct {
+             .fact_rows = @import("cuda_nvfp4_tile.zig").factRows(),
+             .readout_fused = @import("readout_fused.zig").on(),
+             .mx_min_n = @import("cuda_prompt_knobs.zig").mx128MinN(),
++            .mx_exact = @import("cuda_prompt_knobs.zig").mxExact(),
+         };
+     }
+ };
+@@ -136,7 +138,7 @@ pub const Kernels = struct {
+         errdefer k.native_lane.unload();
+         const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
+         if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
+-        try k.native_lane.loadPromptMx(k.forms.mx_min_n); // prompt passes only (nativeMatmulFor)
++        try k.native_lane.loadPromptMx(k.forms.mx_min_n, k.forms.mx_exact); // prompt passes only (nativeMatmulFor)
+         const sms = try currentSmCount(d);
+         k.nvfp4 = try cuda.experts.Nvfp4Experts.load(d, @intCast(sms));
+         errdefer k.nvfp4.unload();
+@@ -169,10 +171,11 @@ pub const Kernels = struct {
+         return k.native_lane.matmulOut(s, x, ldx, m, w, y, out, part);
+     }
+ 
+-    /// nativeMatmul, but a prompt pass's (`prompt`) MXFP8 projections of forms.mx_min_n columns or more take the relaxed
+-    /// 128 x 128 MXFP8 tile (one fp32 chain over K, no slices: `y` holds the whole sum).
++    /// nativeMatmul, but a prompt pass's (`prompt`) MXFP8 projections of forms.mx_min_n columns or more take a 128 x 128
++    /// MXFP8 tile that writes the whole sum to `y`: the relaxed one (one fp32 chain over K), or with forms.mx_exact the
++    /// exact-order one over 128 rows (the lane's bits).
+     pub fn nativeMatmulFor(k: *const Kernels, prompt: bool, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64, out: cuda.qmmf.Out) !void {
+-        if (prompt and k.native_lane.takesPromptMx(w)) return k.native_lane.matmulPromptMx(s, x, ldx, m, w, y, out);
++        if (prompt and k.native_lane.takesPromptMx(w, m)) return k.native_lane.matmulPromptMx(s, x, ldx, m, w, y, out);
+         return k.nativeMatmul(s, x, ldx, m, w, y, part, out);
+     }
+ 
+diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
+index 8dea70d93..12ccb2aba 100644
+--- a/zig/src/families/flashnext/cuda_disk.zig
++++ b/zig/src/families/flashnext/cuda_disk.zig
+@@ -323,7 +323,10 @@ pub fn policyOf(c: anytype) [13]u64 {
+     grids.update(std.mem.asBytes(&k.fp8.resident));
+     if (k.expert_tile) |x| grids.update(std.mem.asBytes(&x.resident));
+     grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
+-    grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
++    // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile; the exact-order one keeps the exact
++    // kernels' bits, so TF_FLASHNEXT_PROMPT_MX_EXACT=1 keys as 0 does
++    const mx_min_n: usize = if (f.mx_exact) 0 else f.mx_min_n;
++    grids.update(std.mem.asBytes(&mx_min_n));
+     return .{
+         // TF_FLASHNEXT_CHUNK_SOLO and _CHUNK as resolved: a pass's rows alone, and beside a decoding stream
+         e.chunk,
+diff --git a/zig/src/families/flashnext/cuda_prompt_knobs.zig b/zig/src/families/flashnext/cuda_prompt_knobs.zig
+index 672d80bf4..df47ffe0b 100644
+--- a/zig/src/families/flashnext/cuda_prompt_knobs.zig
++++ b/zig/src/families/flashnext/cuda_prompt_knobs.zig
+@@ -8,6 +8,13 @@ pub fn mx128MinN() usize {
+     return std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1024;
+ }
+ 
++/// TF_FLASHNEXT_PROMPT_MX_EXACT=1: those projections take the exact-order 128 x 128 tile instead, whose every output has the
++/// exact kernels' bits (default 0: the relaxed tile).
++pub fn mxExact() bool {
++    // the startup check refused every malformed value already, so a plain default stands here
++    return @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_MX_EXACT", false) catch false;
++}
++
+ test "unset, the MXFP8 projections of 1,024 columns or more take the prompt tile" {
+     if (std.c.getenv("TF_FLASHNEXT_PROMPT_MX128") == null) try std.testing.expectEqual(@as(usize, 1024), mx128MinN());
+ }
+diff --git a/zig/src/native/cuda_disk_policy_test.zig b/zig/src/native/cuda_disk_policy_test.zig
+index e99d254ba..05e49cf48 100644
+--- a/zig/src/native/cuda_disk_policy_test.zig
++++ b/zig/src/native/cuda_disk_policy_test.zig
+@@ -183,8 +183,12 @@ test "disk identity: Flash Next CUDA resolved prompt rows, kernel forms and expe
+     try changed.append(t.allocator, try flashKey(&x, &c));
+     k.forms.readout_fused = true;
+     k.forms.mx_min_n = 0; // TF_FLASHNEXT_PROMPT_MX128=0: the MXFP8 projections on the exact kernels
+-    try changed.append(t.allocator, try flashKey(&x, &c));
++    const exact_kernels = try flashKey(&x, &c);
++    try changed.append(t.allocator, exact_kernels);
+     k.forms.mx_min_n = 1024;
++    k.forms.mx_exact = true; // TF_FLASHNEXT_PROMPT_MX_EXACT=1: the exact-order tile, the exact kernels' bits and key
++    try t.expectEqual(exact_kernels, try flashKey(&x, &c));
++    k.forms.mx_exact = false;
+     k.expert_tile = .{ .mod = undefined, .fns = undefined, .resident = .{ 64, 64 }, .selection = .up };
+     const up = try flashKey(&x, &c);
+     k.expert_tile.?.selection = .both; // the same grids: the selection alone moves the key
+@@ -225,7 +229,7 @@ test "disk identity: Flash Next CUDA prompt forms take each setting's value at l
+     const env = @import("sys").env;
+     const Engine = @typeInfo(@FieldType(flash.Cuda, "engine")).pointer.child;
+     const Forms = @FieldType(@FieldType(Engine, "batch_k"), "forms");
+-    const names = [_][:0]const u8{ "TF_FLASHNEXT_GDN_FUSED", "TF_FLASHNEXT_GDN_CHAIN_TPR", "TF_FLASHNEXT_HC_FUSE", "TF_FLASHNEXT_KEEP_INPASS", "TF_FLASHNEXT_READOUT_ROWS", "TF_FLASHNEXT_FACT_ROWS", "TF_FLASHNEXT_READOUT_FUSED", "TF_FLASHNEXT_PROMPT_MX128" };
++    const names = [_][:0]const u8{ "TF_FLASHNEXT_GDN_FUSED", "TF_FLASHNEXT_GDN_CHAIN_TPR", "TF_FLASHNEXT_HC_FUSE", "TF_FLASHNEXT_KEEP_INPASS", "TF_FLASHNEXT_READOUT_ROWS", "TF_FLASHNEXT_FACT_ROWS", "TF_FLASHNEXT_READOUT_FUSED", "TF_FLASHNEXT_PROMPT_MX128", "TF_FLASHNEXT_PROMPT_MX_EXACT" };
+     for (names) |n| _ = env.unsetenv(n);
+     defer for (names) |n| {
+         _ = env.unsetenv(n);
+@@ -243,6 +247,8 @@ test "disk identity: Flash Next CUDA prompt forms take each setting's value at l
+     try t.expect(Forms.resolve().readout_fused);
+     _ = env.setenv("TF_FLASHNEXT_GDN_CHAIN_TPR", "1", 1);
+     try t.expect(Forms.resolve().gdn_chain_tpr);
++    _ = env.setenv("TF_FLASHNEXT_PROMPT_MX_EXACT", "1", 1);
++    try t.expect(Forms.resolve().mx_exact);
+ }
+ 
+ test "disk identity: the fused read-out is on unless TF_FLASHNEXT_READOUT_FUSED is 0" {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 314b9ec11..d56698fdd 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -309,6 +309,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_DSV41_LAYERS", .scope = .dsv41, .kind = .range, .forms = "lo-hi: two whole layer numbers from 0 to 4294967295 with lo <= hi" },
+     .{ .name = "TF_DSV41_ROWS_CAP", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 }, .forms = "1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48 or 64" },
+     .{ .name = "TF_FLASHNEXT_PROMPT_BF16", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_FLASHNEXT_PROMPT_MX_EXACT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_WINDOW_GRAPH", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_WINDOW_GRAPH_PARITY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_LANE_PARTS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+diff --git a/zig/src/platform/environment_flashnext_test.zig b/zig/src/platform/environment_flashnext_test.zig
+index 49bcea740..46e595cf4 100644
+--- a/zig/src/platform/environment_flashnext_test.zig
++++ b/zig/src/platform/environment_flashnext_test.zig
+@@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
+     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
+ }
+ 
+-test "Flash Next strict env: the table holds all 46 settings: 30 switches, 10 integers, 1 real, 5 structured" {
++test "Flash Next strict env: the table holds all 47 settings: 31 switches, 10 integers, 1 real, 5 structured" {
+     var counts: [4]usize = @splat(0);
+     for (e.rules) |r| if (r.scope == .flashnext) {
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 30, 10, 1, 5 }, counts);
++    try t.expectEqual([4]usize{ 31, 10, 1, 5 }, counts);
+ }
+ 
+ test "Flash Next strict env: unset reads the caller default and every row keeps its blank contract" {
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index f0cd98e48..a53523c27 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -28,6 +28,8 @@ pub const valid = [_]Case{
+     .{ .name = "TF_LFM3_METAL_WARM_TURNS", .raw = "1", .n = 1 },
+     .{ .name = "TF_FLASHNEXT_READOUT_FUSED", .raw = "0", .n = 0 },
+     .{ .name = "TF_FLASHNEXT_READOUT_FUSED", .raw = "1", .n = 1 },
++    .{ .name = "TF_FLASHNEXT_PROMPT_MX_EXACT", .raw = "0", .n = 0 },
++    .{ .name = "TF_FLASHNEXT_PROMPT_MX_EXACT", .raw = "1", .n = 1 },
+     .{ .name = "TF_QWEN35_ATTN_ALL_ROWS", .raw = "0", .n = 0 },
+     .{ .name = "TF_QWEN35_ATTN_ALL_ROWS", .raw = "1", .n = 1 },
+     .{ .name = "TENSORFOLD_VIDEO_TOKENS", .raw = "0", .n = 0 },
+diff --git a/zig/tests/cuda/main.zig b/zig/tests/cuda/main.zig
+index 8da95f827..3f7f02bf0 100644
+--- a/zig/tests/cuda/main.zig
++++ b/zig/tests/cuda/main.zig
+@@ -228,6 +228,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
+     if (std.mem.eql(u8, cmd, "qmmf-prompt")) return @import("qmmf_prompt_tests.zig").run(gpu);
+     if (std.mem.eql(u8, cmd, "qmmf-prompt-contract")) return @import("contract_qmmf_prompt.zig").run(gpu);
+     if (std.mem.eql(u8, cmd, "qmmf-prompt-mx")) return @import("qmmf_prompt_mx_tests.zig").run(gpu);
++    if (std.mem.eql(u8, cmd, "qmmf-prompt-mx-exact")) return @import("qmmf_prompt_mx_exact_tests.zig").run(gpu);
+     if (std.mem.eql(u8, cmd, "qmmf-prompt-repro")) return @import("qmmf_prompt_tests.zig").repro(gpu);
+     if (std.mem.eql(u8, cmd, "qmmf-prompt-bench")) return @import("qmmf_prompt_tests.zig").bench(gpu);
+     if (std.mem.eql(u8, cmd, "lane-half")) return lane_half_tests.run(gpu);
+diff --git a/zig/tests/cuda/main_usage.zig b/zig/tests/cuda/main_usage.zig
+index d76b6754c..1441ea2bf 100644
+--- a/zig/tests/cuda/main_usage.zig
++++ b/zig/tests/cuda/main_usage.zig
+@@ -154,6 +154,7 @@ pub const usage =
+     \\  qmmf-prompt-repro        isolate M=65 N=8240 K=2560 SK=4 BF16 without clusters
+     \\  qmmf-prompt-bench        rank0 normal-main weighted A-B-A timings, plus separate MTP hidden timings
+     \\  qmmf-prompt-mx           relaxed MXFP8 prompt tile: FP64 bound, row bytes independent of the call's rows, timed against the lane
++    \\  qmmf-prompt-mx-exact     exact-order MXFP8 prompt tile: outputs differing in bits from the lane (none), timed against the lane and relaxed tile
+     \\  qmm-prefill-many-bench    same-process A-B-A screening for the GB10 launch fusion
+     \\  prompt-swiglu-contract    the lean gate/up SwiGLU pair against two products and the act kernel, controls red
+     \\  prompt-swiglu-bench       same-process A-B-A: the lean SwiGLU pair against two products and the act kernel
+diff --git a/zig/tests/cuda/qmmf_prompt_mx_exact_tests.zig b/zig/tests/cuda/qmmf_prompt_mx_exact_tests.zig
+new file mode 100644
+index 000000000..4dd5bd448
+--- /dev/null
++++ b/zig/tests/cuda/qmmf_prompt_mx_exact_tests.zig
+@@ -0,0 +1,123 @@
++//! The exact-order MXFP8 prompt tile (qmmf.cu prompt_mx_body EXACT, TF_FLASHNEXT_PROMPT_MX_EXACT) against the exact lane:
++//! at each shape, how many outputs differ in bits from the lane's (fp32 and bf16 out) for the relaxed tile and this tile,
++//! which must be none, then the median time of the three on bf16 out.
++const std = @import("std");
++const cuda = @import("cuda");
++const check = @import("check.zig");
++const rig = @import("flashnext_rig.zig");
++
++const Shape = struct { n: usize, k: usize };
++
++/// Widths of 1,024 to 4,096 columns and an odd multiple of 64 at Flash Next's K (2,560 inputs, 6,144 for the mixer
++/// output), then its two widest projections; the weights' K slices are 1, 2, 4 and 8 among these.
++const shapes = [_]Shape{
++    .{ .n = 1024, .k = 2560 },
++    .{ .n = 2048, .k = 2560 },
++    .{ .n = 4096, .k = 2560 },
++    .{ .n = 2112, .k = 2560 },
++    .{ .n = 1024, .k = 6144 },
++    .{ .n = 2560, .k = 6144 },
++    .{ .n = 16480, .k = 2560 },
++    .{ .n = 13952, .k = 2560 },
++};
++const row_counts = [_]usize{ 1, 64, 128, 300, 1024, 3072 };
++const max_rows = row_counts[row_counts.len - 1];
++const runs = 9;
++
++/// Random e4m3 codes (no NaN) and UE8M0 scales from 2^-15 to 2^8 with some 2^-127 bytes, packed for the lane.
++fn weight(r: *rig.Rig, a: std.mem.Allocator, rng: std.Random, sh: Shape) !cuda.qmmf.Weight {
++    const codes = try a.alloc(u8, sh.n * sh.k);
++    for (codes) |*c| {
++        const v = rng.int(u8);
++        c.* = if (v & 0x7F == 0x7F) 0 else v;
++    }
++    const scales = try a.alloc(u8, sh.n * sh.k / 32);
++    for (scales, 0..) |*s, i| s.* = if (i % 97 == 0) 0 else 112 + rng.uintLessThan(u8, 24);
++    const pc = try a.alloc(u8, cuda.mxfp8.padded(sh.n) * sh.k);
++    cuda.mxfp8.packCodes(pc, codes, sh.n, sh.k);
++    const ps = try a.alloc(u8, cuda.mxfp8.padded(sh.n) * (sh.k / 32));
++    cuda.mxfp8.packScales(ps, scales, sh.n, sh.k);
++    var w = cuda.mxfp8.weight(try r.dev(pc), try r.dev(ps), sh.n, sh.k);
++    w.scale = 0.8125; // the tensor scale multiplies each sum once
++    return w;
++}
++
++fn call(lane: *const cuda.qmmf.Lane, which: usize, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64, out: cuda.qmmf.Out) !void {
++    switch (which) {
++        0 => try lane.matmulOut(s, x, ldx, m, w, y, out, part),
++        1 => try lane.matmulPromptMxTile(s, x, ldx, m, w, y, out, m <= cuda.qmmf.prompt_mx_small_rows),
++        else => try lane.matmulPromptMxExact(s, x, ldx, m, w, y, out),
++    }
++}
++
++/// Outputs whose bits differ from `want`'s.
++fn differing(comptime T: type, got: []const T, want: []const T) usize {
++    var n: usize = 0;
++    for (got, want) |g, w| n += @intFromBool(g != w);
++    return n;
++}
++
++pub fn run(gpu: check.Gpu) !void {
++    var arena = std.heap.ArenaAllocator.init(gpu.gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var prng = std.Random.DefaultPrng.init(0x3128_0e);
++    var r = try rig.Rig.init(gpu, a, prng.random());
++    defer r.deinit();
++    var lane = try cuda.qmmf.Lane.load(gpu.d, @intCast(try gpu.ctx.capability() / 10));
++    defer lane.unload();
++    try lane.loadPromptMx(1024, true);
++    var start = try cuda.Event.init(gpu.d, true);
++    defer start.deinit();
++    var stop = try cuda.Event.init(gpu.d, true);
++    defer stop.deinit();
++    var checked: usize = 0;
++    for (shapes) |sh| {
++        const w = try weight(&r, a, prng.random(), sh);
++        const ldx = sh.k + 64; // rows apart, as a pass's views are
++        const x = try r.dev(std.mem.sliceAsBytes(r.bfs(max_rows * ldx, 1.0)));
++        var part_bytes: usize = 16;
++        for (row_counts) |m| part_bytes = @max(part_bytes, lane.partBytes(m, w));
++        const part = try r.out(part_bytes);
++        const bytes = max_rows * sh.n * 4;
++        var ys: [3]u64 = undefined;
++        for (&ys) |*y| y.* = try r.out(bytes);
++        for (row_counts) |m| {
++            const total = m * sh.n;
++            var diff: [2][2]usize = undefined; // relaxed, exact-order; fp32 then bf16
++            for ([_]cuda.qmmf.Out{ .f32, .bf16 }, 0..) |out, oi| {
++                for (ys, 0..) |y, which| {
++                    // 0xff bytes first, so an output a kernel never writes reads as a difference
++                    try gpu.d.check(gpu.d.api.cuMemsetD8Async(y, 0xff, bytes, r.s.handle), "cuMemsetD8Async");
++                    try call(&lane, which, r.s, x, ldx, m, w, y, part, out);
++                }
++                try r.s.synchronize();
++                if (out == .f32) {
++                    const want = try r.back(u32, ys[0], total);
++                    for (0..2) |t| diff[t][oi] = differing(u32, try r.back(u32, ys[t + 1], total), want);
++                } else {
++                    const want = try r.back(u16, ys[0], total);
++                    for (0..2) |t| diff[t][oi] = differing(u16, try r.back(u16, ys[t + 1], total), want);
++                }
++            }
++            var us: [3]f64 = undefined;
++            for (&us, 0..) |*u, which| {
++                for (0..2) |_| try call(&lane, which, r.s, x, ldx, m, w, ys[which], part, .bf16);
++                var t: [runs]f64 = undefined;
++                for (&t) |*v| {
++                    try start.record(r.s);
++                    try call(&lane, which, r.s, x, ldx, m, w, ys[which], part, .bf16);
++                    try stop.record(r.s);
++                    try stop.synchronize();
++                    v.* = @as(f64, try start.elapsedMs(stop)) * 1e3;
++                }
++                std.mem.sort(f64, &t, {}, std.sort.asc(f64));
++                u.* = t[runs / 2];
++            }
++            std.debug.print("qmmf-prompt-mx-exact n={d} k={d} sk={d} m={d}: outputs differing from the lane (fp32/bf16 of {d}): relaxed {d}/{d}, exact-order {d}/{d}; median us: lane {d:.1}, relaxed {d:.1}, exact-order {d:.1}\n", .{ sh.n, sh.k, cuda.qmmf.slices(w), m, total, diff[0][0], diff[0][1], diff[1][0], diff[1][1], us[0], us[1], us[2] });
++            try check.expect(diff[1][0] == 0 and diff[1][1] == 0, "exact-order tile n={d} k={d} m={d}: {d} fp32 and {d} bf16 outputs differ from the exact lane", .{ sh.n, sh.k, m, diff[1][0], diff[1][1] });
++            checked += 2 * total;
++        }
++    }
++    check.pass("exact-order MXFP8 prompt tile: all {d} outputs (fp32 and bf16, {d} shapes x {d} row counts) carry the exact lane's bits", .{ checked, shapes.len, row_counts.len });
++}
+diff --git a/zig/tests/cuda/qmmf_prompt_mx_tests.zig b/zig/tests/cuda/qmmf_prompt_mx_tests.zig
+index b21c37000..01024615a 100644
+--- a/zig/tests/cuda/qmmf_prompt_mx_tests.zig
++++ b/zig/tests/cuda/qmmf_prompt_mx_tests.zig
+@@ -43,11 +43,11 @@ pub fn run(gpu: check.Gpu) !void {
+     defer r.deinit();
+     var lane = try cuda.qmmf.Lane.load(gpu.d, @intCast(try gpu.ctx.capability() / 10));
+     defer lane.unload();
+-    try lane.loadPromptMx(1024);
++    try lane.loadPromptMx(1024, false);
+     for (shapes) |sh| {
+         const built = try build(&r, a, prng.random(), sh);
+         const w = built.w;
+-        try check.expect(lane.takesPromptMx(w), "{s}: the tile takes an MXFP8 weight of {d} columns", .{ sh.name, sh.n });
++        try check.expect(lane.takesPromptMx(w, full_rows), "{s}: the tile takes an MXFP8 weight of {d} columns", .{ sh.name, sh.n });
+         const ldx = sh.k + 64; // rows apart, as a pass's views are
+         const xs = r.bfs((full_rows + shift) * ldx, 1.0);
+         const x = try r.dev(std.mem.sliceAsBytes(xs));
+diff --git a/zig/tests/fixtures/pocket-serving-approved.tsv b/zig/tests/fixtures/pocket-serving-approved.tsv
+index 82e67114a..abe9e1aa2 100644
+--- a/zig/tests/fixtures/pocket-serving-approved.tsv
++++ b/zig/tests/fixtures/pocket-serving-approved.tsv
+@@ -60,8 +60,8 @@ zig/src/families/flashnext/cuda_ple_check.zig	e8b7cac1e0d3718f106482f6cff7375c00
+ zig/src/families/flashnext/cuda_prompt_wt.zig	8380e31b7b84ed00eedbb1c49598987508ac84538590e532ba77b1db82ae8925	0	1.1.2 increments S1 checkpoint security; approved 20 Oct 2026
+ zig/src/families/flashnext/cuda_rank_media.zig	e5c268c8cf257934bb49fe401ba6213ea8b108258bbfd4d06edb990d568c3c2b	0	1.1.2 increments 176 (#1034); approved 20 Oct 2026
+ zig/src/families/flashnext/cuda_rank_wire.zig	d4de46419b4c9e927993087d9fa1445fff4cab4c82cd8e1fd7948d54c34f5e61	0	1.1.2 increments 175 (#1034), 179 (#1034); approved 20 Oct 2026
+-zig/kernels/cuda/qmmf.cu	75bf5c43ece181b7b7b99d8988fc3b05811eddcd2b59ad51f8f76bc1cfab5480	0	Lokinfer fork: patch 0004
+-zig/src/cuda/qmmf.zig	f2c7c879c35c4346390be9c19c0872acfcefb5e2c9ab358a7120ccaee87f45b3	0	Lokinfer fork: patch 0004
++zig/kernels/cuda/qmmf.cu	8e0259aab38836d0cdd02f1d460c50b8956c344619225f63b62cc4e455f7dcaf	0	Lokinfer fork: patch 0004, exact-order MXFP8 prompt tile
++zig/src/cuda/qmmf.zig	c6a064ecd7d60f92d5b0af1bcc82036b31ebb152b9e3850cba618881ad00537c	0	Lokinfer fork: patch 0004, exact-order MXFP8 prompt tile
+ zig/src/families/flashnext/cuda_images.zig	55a4416ab5fa2c1f61953495715575c5b66bf22b199a7b03ef18d009f2054d26	0	Lokinfer fork: patch 0003,patch 0005,patch 0009
+ zig/src/families/flashnext/cuda_images_test.zig	5950a108a01dbd26cedb64aa3765b766f47068879d3875a5f0a2deed1b64e2a6	0	Lokinfer fork: patch 0009,TENSORFOLD_PREEMPT_TURN park and return
+ zig/src/families/flashnext/cuda_lanes_admission_test.zig	82e0aa33bcf517cff884d6bc55fadf0a0460c406c1d333f29b3a68152fe04434	0	Lokinfer fork: patch 0009,TENSORFOLD_PREEMPT_TURN park and return

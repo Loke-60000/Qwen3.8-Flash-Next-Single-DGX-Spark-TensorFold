@@ -14,7 +14,7 @@ TensorFold
   in scripts/config.sh; the image carries that build in /opt/tensorfold and TensorFold's LICENSE, LICENSES/, NOTICE and
   THIRD_PARTY_NOTICES.md in /opt/tensorfold/share/doc/tensorfold. The files in patches/ modify TensorFold's source and
   are applied to it with git apply before the build. The changes in patches/ are this project's work, listed one by one in CREDITS.md (0002 to 0004 written by
-  MiaAI-Lab (Mia's AI Lab), 0005 by chai-md re-based by MiaAI-Lab, 0006 to 0020 by Loke-60000), under the MIT
+  MiaAI-Lab (Mia's AI Lab), 0005 by chai-md re-based by MiaAI-Lab, 0006 to 0028 by Loke-60000), under the MIT
   License; the TensorFold code they modify, and quote as diff context, stays under TensorFold's licenses: Apache-2.0,
   and for code written before 0.6.0 also its MIT notice (TensorFold's LICENSES/MIT.txt), so keep TensorFold's NOTICE
   and this copyright and permission notice with any copy of a patched tree:

@@ -258,7 +258,7 @@ cd Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold
 ./start.sh
 ```
 
-The first run builds the image (TensorFold v1.3.7 plus `patches/0002` to `0020`) and downloads the checkpoint
+The first run builds the image (TensorFold v1.3.7 plus `patches/0002` to `0028`) and downloads the checkpoint
 (about 96 GiB). Later starts only load the weights, and `start.sh` prints `Qwen3.8-Flash-Next is now LIVE! on
 port 8888` once a smoke test passes.
 
@@ -307,6 +307,13 @@ they're on [Lokinfer](https://github.com/Loke-60000/lokinfer/tree/main-gl), the 
 | `0018` | `TF_KV_SHARE` for Flash Next, kept prompt states on the shared page pool, and `TENSORFOLD_ROWS_RETURNING` | Loke-60000 |
 | `0019` | documents the settings the patches add, so TensorFold's environment-names check passes | Loke-60000 |
 | `0020` | `TENSORFOLD_ROWS_KEY_FILE`, the disk tier's files encrypted with AES-256-GCM | Loke-60000 |
+| `0021` | admission counts only the pool pages eviction can really free | Loke-60000 |
+| `0022`, `0025` | `TENSORFOLD_ROWS_ASYNC`, disk-tier writes behind the decoding streams instead of pausing them | Loke-60000 |
+| `0023` | `TENSORFOLD_ROWS_COMPRESS`, lossless packing of the disk tier's files | Loke-60000 |
+| `0024` | `TENSORFOLD_ROWS_RETURNING` for the copy cache too | Loke-60000 |
+| `0026` | `TENSORFOLD_PREEMPT_TURN`, decoding requests take turns on disk when others wait | Loke-60000 |
+| `0027` | `TF_FLASHNEXT_PROMPT_MX_EXACT`, a faster prefill tile with the exact kernels' bits | Loke-60000 |
+| `0028` | faster page release at the end of long requests, Windows build and test fixes | Loke-60000 |
 
 The patches are tested with `tools/exact.py`, `tools/toolcheck.py`, `tools/disk_check.py` and the engine's host tests.
 Drafted replies, concurrent replies and replies resumed from disk all match a plain one-at-a-time reply, and applying
@@ -338,7 +345,7 @@ patches to it are under TensorFold's licenses.
   ([Loke-60000/Qwen3.8-Flash-Next-FP4-Local-house-qsa-directions](https://huggingface.co/Loke-60000/Qwen3.8-Flash-Next-FP4-Local-house-qsa-directions)).
 - **Model:** [Qwen3.8 Flash Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) by the Qwen team (Alibaba).
 - **Checkpoint:** NVIDIA's [FP4 QAD export](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) (Model Optimizer).
-- **Lab patches `0006` to `0020`, benchmarks and this README:** Loke-60000.
+- **Lab patches `0006` to `0028`, benchmarks and this README:** Loke-60000.
 - **Card photos:** public domain, from NASA (Apollo 8, Apollo 17, the International Space Station, the Solar Dynamics
   Observatory, Armstrong Flight Research Center, and Cassini with JPL-Caltech and the Space Science Institute) and NOAA,
   through Wikimedia Commons.

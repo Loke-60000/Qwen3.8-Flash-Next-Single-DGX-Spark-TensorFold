@@ -1,0 +1,3221 @@
+diff --git a/docs/api.md b/docs/api.md
+index 8fbf28533..922aa7f20 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -1401,7 +1401,7 @@ cells, drafted/plain, cached/fresh and concurrent/solo checks. See [request seed
+ at scrape time (the scrape is not one atomic snapshot), and a family the server cannot count honestly is left
+ out of the text rather than reported at a permanent zero.
+ 
+-The scrape carries `requests_running`, `requests_waiting`, `prompt_tokens_total`, `generation_tokens_total`,
++The scrape carries `requests_running`, `requests_waiting`, `requests_parked_turns` (requests whose decoding parked on disk until their next turn, counted in neither of the two before it), `prompt_tokens_total`, `generation_tokens_total`,
+ `generation_tokens_running`, `kv_cache_usage_ratio` (one `pool` label per live stream cache), `mtp_drafted_total` and `mtp_accepted_total`
+ (draft tokens verified and kept on finished requests; the engines keep one draft counter, so copies and chain
+ drafts share it), `kept_tool_calls_unoffered_total` and `kept_tool_calls_malformed_total` (tool-call envelopes kept as
+@@ -1414,7 +1414,7 @@ The readings vLLM also has are repeated under its names (`num_requests_running`,
+ `e2e_request_latency_seconds`, `request_decode_time_seconds`, `request_prefill_time_seconds`) with identical values, so a dashboard copied from vLLM fills by swapping the
+ `tensorfold:` prefix for the metric name. `client_disconnections_total` (requests the client walked away from)
+ and `preemptions_total` (requests requeued for memory before their first token, plus background passes that
+-yielded their lane to foreground work) are published where the
++yielded their lane to foreground work, plus decoding streams parked on disk after their turn) are published where the
+ server counts those events, and never at a fabricated zero.
+ An engine that keeps prompt states between requests (Flash Next and GLM-5.3-Flash unless `--prompt-cache-gib 0`)
+ adds `prompt_tokens_cached_total` (already vLLM's name), the prompt tokens of finished requests restored from a kept
+@@ -1453,7 +1453,7 @@ An engine on the shared lane host adds these groups, each complete or absent:
+ 
+ | Group | Families |
+ | --- | --- |
+-| Requests | `requests_waiting_by_reason{reason}` (queued requests by the one wait reason each holds, every reason always present; they sum to `requests_waiting`), `restore_fallbacks_total` (requests whose saved prefix could not be restored, so they prefilled from zero and were served; once a request), `waiting_prompt_tokens` (prompt tokens of queued requests, before any kept prefix restores part of them), `filling_prompt_tokens_left` (absent while a backend without fill progress fills), `requests_started_total`, `requests_requeued_total`, `background_yields_total` |
++| Requests | `requests_waiting_by_reason{reason}` (queued requests by the one wait reason each holds, every reason always present; they sum to `requests_waiting`), `restore_fallbacks_total` (requests whose saved prefix could not be restored, so they prefilled from zero and were served; once a request), `waiting_prompt_tokens` (prompt tokens of queued requests, before any kept prefix restores part of them), `filling_prompt_tokens_left` (absent while a backend without fill progress fills), `requests_started_total`, `requests_requeued_total`, `background_yields_total`, `requests_parked_total` (decoding streams that parked on disk after their turn so a waiting request could run, `TENSORFOLD_PREEMPT_TURN`) |
+ | Work | `scheduler_tokens_total{mode}` with `prefill_compute`, `prefill_cache` and `decode` (output tokens after each request's first), counted as the work happens, and `prefill_busy_seconds_total`: engine seconds in prompt calls whose work `prefill_compute` counted. The `prefill_compute` delta over its delta is the prefill rate. A family round planner publishes no work group |
+ | Capacity | `kv_capacity_mode{mode}` (`window` or `paged`), `lanes_free`, and for a paged engine `kv_pool_capacity_tokens`, `kv_pool_available_tokens`, `kv_pool_reclaimable_tokens`, `kv_pool_promised_tokens` with `pool="main"`, and `kv_pool_run_available` where the family needs a contiguous run. Published by the CUDA lane host: `window` for an engine without a page plan, `paged` with GLM-5.3-Flash's pool on rank 0; other paged families leave the group out until they name their pool |
+ 
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index ea37a5141..0e7c47047 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -237,6 +237,8 @@ reports the setting's own value, does not count as logging.
+ | `TENSORFOLD_P2P_PROBE` | release, tool, test | logs |
+ | `TENSORFOLD_PARALLEL` | release, tool | other |
+ | `TENSORFOLD_PHASE_METRICS` | release, tool, test | other |
++| `TENSORFOLD_PREEMPT_DAILY_GIB` | release, tool, test | other |
++| `TENSORFOLD_PREEMPT_TURN` | release, tool, test | writes-content |
+ | `TENSORFOLD_PREFILL_BUDGET` | release, tool, test | other |
+ | `TENSORFOLD_PREFILL_ORDER` | release, tool, test | other |
+ | `TENSORFOLD_PREFILL_POLICY` | release, tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index b6bad8a59..4e35e7fb3 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -15,6 +15,8 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TENSORFOLD_PARALLEL` | Whole count 1 through 4096, or `auto` (`auto` = 8); default: what `--parallel` says. Read only when `--parallel` is not on the command line, so the flag wins; blank keeps the default; other values are refused at server startup |
+ | `TENSORFOLD_PRESSURE_CACHE_PERCENT` | Whole percentage 0 through 100; default 50 |
+ | `TENSORFOLD_PREFIX_WAIT_MS` | Whole milliseconds 0 through 4294967295; zero disables waiting; default 60000 |
++| `TENSORFOLD_PREEMPT_DAILY_GIB` | Whole GiB 0 through 16777216; default 1024. The bytes that parked replies may write to the disk tier each day, counted apart from `--learn-daily-gib`. When it is spent, a reply that would park keeps running and requests wait as they do without `TENSORFOLD_PREEMPT_TURN`. `0` refuses every park ([preemption](preemption.md)) |
++| `TENSORFOLD_PREEMPT_TURN` | Whole tokens 0 through 65536; default 0 (off). Above 0, a decoding reply that has emitted this many tokens since it last started may be parked on disk when another request waits for a lane or pool room; it comes back later and continues with the same tokens. The backend must support parking, otherwise the setting has no effect ([preemption](preemption.md)) |
+ | `TENSORFOLD_PRIORITY_AGE_MS` | Whole milliseconds 0 through 4294967295; default 0. Above 0, a background request queued for at least this long may be admitted before foreground requests. Eligibility, memory and lane limits still apply; 0 keeps foreground-first FIFO |
+ | `TENSORFOLD_PULL_CONNECT_SECONDS` | Whole seconds 1 through 4294967295; how long `pull` waits for a connection to the hub, the storage host or the proxy; default 30 |
+ | `TENSORFOLD_PULL_STALL_SECONDS` | Whole seconds 1 through 4294967295; how long `pull` waits for the next byte before it resumes the file with a range request (at most 3 times); default 60 |
+diff --git a/docs/preemption.md b/docs/preemption.md
+new file mode 100644
+index 000000000..0c612233b
+--- /dev/null
++++ b/docs/preemption.md
+@@ -0,0 +1,182 @@
++# Turns on the lanes (preemption to disk)
++
++When more conversations want to decode than the KV pool or the lanes can hold, the server can let them take turns.
++A reply that has had its turn is parked on disk, and the request that waited longest takes its lane. The parked
++reply comes back later and goes on with exactly the tokens it would have produced without the pause. Every request
++keeps its full context, so a busy server is slower per request but keeps serving all of them.
++
++The feature is off by default. `TENSORFOLD_PREEMPT_TURN=<tokens>` turns it on and sets the length of a turn. `0` or
++unset keeps the behaviour described in the next section. It has an effect only on a backend that can park a stream.
++On Flash Next a park needs the shared prompt pages (`TF_KV_SHARE`), the disk tier (`--spill-gib` or
++`--learn-conversations`) and its writer thread (`TENSORFOLD_ROWS_ASYNC=1`). Without them every park is refused, and
++requests wait as they do without the feature.
++
++## How requests wait without it
++
++1. A request is admitted when a lane is free and the pool can promise pages for its whole prompt, its whole
++   `max_tokens` and one drafted window. The promise is made at admission, so a decoding reply never asks for pages
++   later and is never stopped for memory.
++2. If the request at the head of the queue does not fit, it waits. Smaller requests behind it may start while the
++   replies that were running before it keep running. After that, nothing passes it.
++3. If the backend runs out of memory while a prompt is still going in, the request goes back to the front of the
++   queue and starts again later. Prompt states kept in the pool make that second start cheaper. This is counted in
++   `requests_requeued_total`.
++4. Once a reply has its first token, it keeps its lane and its pages until it ends. A long reply can hold a lane
++   for minutes while other requests wait.
++
++## When a reply parks, and which one
++
++A reply parks only when all of these are true:
++
++- A foreground request waits for a lane or for pool room, or a parked reply waits to come back and cannot.
++- No other hold is in force, such as memory pressure or a disk flush.
++- A running reply has emitted at least one turn of tokens since it last started or came back.
++
++The reply that parks is the one whose turn began first. This gives round-robin order. A reply that is still taking
++its prompt never parks, and neither does a reply that is held because its client reads too slowly.
++
++The next reply or request to run is the one that has waited longest. A parked reply counts from the moment it
++parked, and a new request counts from the moment it arrived. A request that arrived before a reply parked goes first.
++Because every waiting request is ahead of everything that started waiting after it, and every running reply gives
++its lane up after one turn when someone waits, no request waits forever. With L lanes and W requests ahead of it, a
++request waits about W / L turns plus the disk time.
++
++A parked reply needs its full promise again to come back (its prompt, its `max_tokens` and a drafted window). It
++waits until the pool can make that promise.
++
++## Turn length
++
++A park writes the reply's recurrent state, about 110 MiB per stream on Flash Next, whatever the turn length. The KV
++rows add about 14 KB per token (twelve attention layers and the drafting head, fp8). The turn length decides how
++often that fixed cost is paid. 1024 tokens is a good start; 256 tokens gives faster rotation and four times the disk
++writes.
++
++These estimates use about 200 tokens per second in total across 15 streams. They assume the SSD sustains about
++3 GB/s for writes and 5 GB/s for reads, and both figures still need a measurement on the DGX Spark.
++
++| Turn | Parks per second | Written per day at full load | Engine stall if the copy blocks | Stall with the copy beside decoding |
++| --- | --- | --- | --- | --- |
++| 256 | 0.8 | about 8 TiB | about 8% | under 1% |
++| 1024 | 0.2 | about 2 TiB | about 2% | under 1% |
++
++## What a park writes
++
++A park record is a kept state of the conversation at its current position, in the same format the disk tier uses
++for prompt states:
++
++- **Row blocks.** Every full block of 256 rows that only this reply holds is written as a block file. A block file
++  is named by a hash of the model identity, the tokens up to its end and which of those rows were decoded. A block
++  that is already on disk is never written again. KV rows below a reply's position never change, so each park
++  writes only the blocks completed since the last one.
++- **The record's own file.** It holds the recurrent and convolution states, the n-gram tail, the drafting head's
++  buffers and the rows of the last, partly filled block. It is written at every park.
++
++A record keeps the decoded rows exactly as decoding wrote them. Nothing is computed again when the reply comes back.
++
++### Shared prompt pages
++
++A reply often starts from a prompt prefix that the prompt store keeps on shared pages, for example a system prompt and
++tool list that many agents share. The prefix's blocks are named by their tokens, so the first park of any agent
++writes them and every later park of every agent finds them on disk. While a reply is parked, the store keeps its
++own copy of the prefix in the pool as before.
++
++When a reply comes back today, it reads its whole record, the prefix too, into pages of its own. That costs one
++extra read of the prefix and one private copy of it in the pool for the rest of that reply. Adopting the store's
++pages for the prefix and reading only the private tail is the next step.
++
++### Sealing
++
++When `TENSORFOLD_ROWS_KEY_FILE` is set, records are sealed with AES-256-GCM like every other file of the disk tier.
++A record that fails its check is not used. Its request ends with an error and no wrong token is sent.
++
++### Write budget
++
++Parks do not count against `--learn-daily-gib`. They have their own daily allowance instead,
++`TENSORFOLD_PREEMPT_DAILY_GIB` (default 1024 GiB), for these reasons:
++
++- Learning writes are speculative. A kept prompt state may never be read again. A park record is always read back
++  unless its request is cancelled, and each write keeps a request moving.
++- One shared budget would let a busy hour of parking stop learning for the rest of the day, or let learning stop
++  parking. The two features must not starve each other.
++- The SSD still needs a limit. A 4 TB drive rated for about 2,400 TB written over five years can take about 1.3 TB a
++  day. The default for parks is 1 TiB a day. Together with the learning default of 32 GiB, the total stays under that
++  rating.
++
++The cap of the disk tier (`--learn-gib`) never evicts a park record, and a record pins the block files it names.
++A reply keeps the record it came back from until its next park is written, so blocks that did not change are not
++written again. Records are deleted when their reply ends, and at the server's stop. A record that a crash left
++behind is deleted by the next start. They take space only while replies wait.
++At 30 parked agents with long chats, that is about 12 GB. A park is refused when the free space would go under
++`--learn-min-free-gib`.
++
++### When the disk is full or the allowance is spent
++
++A refused park leaves the reply where it was, and it keeps running. Requests then wait as they do without the
++feature. The server tries to park again after 10 seconds. Each refusal writes one warning to the log.
++
++## Coming back
++
++Parked replies come back in the order they parked, interleaved with new requests by arrival time. A reply can come
++back only once its record is written. When it is next in line, its record is read into memory on the I/O thread
++while the others decode, and the copy back into the pool then waits for memory only, not for the disk. If the read is
++not in yet, the lane waits for it and no later request takes it. While a park's pages are still being copied out, no
++other reply parks: those pages come back within a few rounds and the waiting request takes them.
++
++## Why the tokens stay the same
++
++1. The reply's host state never leaves memory: its tokens, sampler, grammar, stop checks and logprobs. Only the
++   device caches move.
++2. The record holds every byte the next forward pass reads for this reply. That is the KV rows of every attention
++   layer and the drafting head for every position so far, the recurrent and convolution states and the n-gram tail.
++   They come back bit for bit. A sealed record that was changed fails its check and is not used.
++3. The rows come back on different pages. Attention reads rows through the reply's page table, so the values it
++   reads are the same.
++4. The reply comes back with no drafts held. Drafts change the speed, not the tokens. Each token is drawn from the
++   model's own row at its position, and a sampled draw is keyed by the request's seed and the position.
++5. One condition remains. A reply's tokens must not depend on which other replies share its batch, because turns
++   change the batch. An unpreempted run under changing load needs the same property, and the GPU test below checks
++   it directly.
++
++## Metrics
++
++- `requests_parked_total` counts parks.
++- `preemptions_total` now also counts parks, beside requeues and background passes that yielded.
++
++## On the GPU (Flash Next)
++
++A Flash Next stream holds a lane, a page table, its pages in the pool, and one contiguous run of pages for its
++recurrent states and drafting buffers.
++
++**Park**, between two rounds:
++
++1. If a drafted window is still open, the park waits for the next round.
++2. The pending DeltaNet rows go into the states.
++3. The run's states are copied into a snapshot on the device. The attention rows, the drafting head's among them,
++   stay on the stream's pages.
++4. The park record takes the snapshot and holds the pages that hold the stream's rows. The lane and its run close
++   at once.
++5. Between rounds, the disk tier's writer copies the record out a block or 16 MiB at a time and writes, seals and
++   syncs it on its thread. Each page goes back to the pool once it is copied out.
++
++**Return:**
++
++1. The record is read into memory ahead of time, then into new pages the record holds.
++2. A lane opens with its run, adopts those pages and takes pages for the rest of its full promise.
++3. The snapshot is restored into the run. The drafting head's entries are set back, without drafts held.
++
++The snapshot copy runs on the compute stream. It moves about 110 MiB inside device memory, well under a
++millisecond. The slow part, the copy to the host and the disk write, runs between rounds and on the writer thread.
++On the GB10 the device and the host share one memory, so that copy is a memory copy, not a PCIe transfer.
++
++## Status
++
++The scheduler, the park record and the Flash Next park and return are built. Host tests cover these cases:
++
++- more requests than fit all finish, each reply identical to running alone, with lanes or pool room as the limit;
++- no request starves, and status counts parked requests apart from running ones;
++- a park writes only blocks that are new, and its record is never a lookup's or the cap's;
++- a refused park, a spent allowance, a slow read and a cancel while parked.
++
++A check on a real GPU parks a pool lane through its disk image and returns it with every byte the same. A full
++Flash Next run with the model loaded is the next test. It must also confirm the last condition in the exactness
++argument above. Images, two ranks and the shared prefix's pages on return are not covered yet.
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index 95437ec10..850476a36 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -573,6 +573,13 @@ fn flashnextChecks(b: *std.Build, target: std.Build.ResolvedTarget, optimize: st
+     const prompt_count = opts.flashnext_count;
+     if (embed_model != null and embed_kernels != null and prompt_ids != null) prompt_run.addArgs(&.{ embed_model.?, embed_kernels.?, prompt_ids.?, prompt_count });
+     b.step("flashnext-prompt", "Run one Flash Next prompt on the captured CUDA kernels").dependOn(&prompt_run.step);
++    // not installed: a pool lane parked through its disk image and returned on the device, no model needed
++    const park_check = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_park_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
++    park_check.addImport("cuda", cuda);
++    park_check.addImport("core", core);
++    park_check.addImport("flashnext", flashnext);
++    park_check.addImport("engine_api", api);
++    b.step("flashnext-park-gpu", "Park a Flash Next pool lane through its disk image and return it on the GPU: every byte the same").dependOn(&b.addRunArtifact(b.addExecutable(.{ .name = "flashnext-park-gpu", .root_module = park_check })).step);
+     // not installed: our own glue against a captured set on one loaded engine (scores of every prompt row, replies)
+     const compare_check = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_compare_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+     compare_check.addImport("cuda", cuda);
+diff --git a/zig/build/lane_halt_host.zig b/zig/build/lane_halt_host.zig
+index 5b2308768..bfc3cdd56 100644
+--- a/zig/build/lane_halt_host.zig
++++ b/zig/build/lane_halt_host.zig
+@@ -25,6 +25,7 @@ pub fn steps(b: *std.Build) void {
+     b.step("test-lane-condition-stress-host", "A held score asker's wake is not taken by the lane thread's timed idle waits, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = api, .filters = &.{"lane condition stress:"} })).step);
+     const halt = b.addTest(.{ .root_module = api, .filters = &.{ "halt (", "halt fails" } });
+     b.step("test-lane-halt-host", "Halt ordering with a fake backend and no GPU dependencies").dependOn(&b.addRunArtifact(halt).step);
++    b.step("test-lane-preempt-host", "Turns on the lanes (TENSORFOLD_PREEMPT_TURN): parked streams come back exact, with a fake backend").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = api, .filters = &.{"turns:"} })).step);
+     b.step("test-lane-lone-host", "Existing lone-driver handoff and reclaim with a fake backend").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = api, .filters = &.{"lone driver"} })).step);
+     b.step("test-lane-api-host", "Shared lane host and engine API CPU regressions").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = api })).step);
+     b.step("test-shared-price-learning-host", "Independent plain prices and signed row learning together without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{ "shared combined prices:", "shared price modes:" } })).step);
+diff --git a/zig/src/core/engine_status.zig b/zig/src/core/engine_status.zig
+index eae20fc82..4bb04b8c1 100644
+--- a/zig/src/core/engine_status.zig
++++ b/zig/src/core/engine_status.zig
+@@ -31,6 +31,8 @@ pub const Status = struct {
+     /// Requests in prefill or decode, and those waiting for a lane.
+     running: u32 = 0,
+     waiting: u32 = 0,
++    /// Requests whose decoding parked on disk until their next turn (TENSORFOLD_PREEMPT_TURN): in neither count above.
++    parked_turns: u32 = 0,
+     decode_tokens_per_second: f64 = 0,
+     prefill_tokens_per_second: f64 = 0,
+     /// Requests that gave a lane up to a later one; null when the engine does not count them.
+diff --git a/zig/src/core/kv_pool.zig b/zig/src/core/kv_pool.zig
+index b363c9a9e..cba26a681 100644
+--- a/zig/src/core/kv_pool.zig
++++ b/zig/src/core/kv_pool.zig
+@@ -628,3 +628,33 @@ test {
+     _ = @import("kv_pool_notify_test.zig");
+     _ = @import("kv_reclaim_test.zig");
+ }
++
++test "a page a park holds while it is copied out is neither free nor eviction's, and is the store's again once released" {
++    var pool = try Pool.init(std.testing.allocator, 8, 4096);
++    defer pool.deinit();
++    var ids: [3]u32 = undefined;
++    try std.testing.expect(pool.hold(&ids)); // the store's idle pages: eviction frees them
++    const Store = struct {
++        ids: []const u32,
++        fn call(_: *anyopaque, _: usize) bool {
++            return false;
++        }
++        fn frees(ctx: *anyopaque, out: []bool) void {
++            const s: *@This() = @ptrCast(@alignCast(ctx));
++            for (s.ids) |id| out[id] = true;
++        }
++    };
++    var store: Store = .{ .ids = &ids };
++    try pool.joinReclaim(.{ .ctx = &store, .call = Store.call, .frees = Store.frees });
++    try std.testing.expectEqual(@as(usize, 3), pool.reclaimable());
++    pool.retain(ids[0]); // a parked stream's record holds it until its bytes are copied out
++    try std.testing.expectEqual(@as(usize, 2), pool.reclaimable());
++    try std.testing.expectEqual(@as(usize, 5), pool.available());
++    try std.testing.expect(!pool.fits(8));
++    pool.release(ids[0]); // copied out: the store's alone again
++    try std.testing.expectEqual(@as(usize, 3), pool.reclaimable());
++    try std.testing.expect(pool.fits(8));
++    pool.leaveReclaim(&store);
++    for (ids) |id| pool.release(id);
++    try std.testing.expect(pool.idle());
++}
+diff --git a/zig/src/core/kv_prompts.zig b/zig/src/core/kv_prompts.zig
+index bce28f2a0..0f22103bd 100644
+--- a/zig/src/core/kv_prompts.zig
++++ b/zig/src/core/kv_prompts.zig
+@@ -44,8 +44,24 @@ pub const Prompts = struct {
+         /// One log line after a prompt pass: where it resumed and how many states it kept.
+         report: *const fn (ctx: *anyopaque, prompt: usize, from: u32, kept: u64) void,
+         free: *const fn (ctx: *anyopaque, marks: []const u32) void,
++        /// TENSORFOLD_PREEMPT_TURN: a decoding stream's state at `at` (its snapshot `saved`, taken over even on an
++        /// error, and its rows on `pages`, held once more until copied out) written behind as park record `serial`.
++        park: ?*const fn (ctx: *anyopaque, p: Park) anyerror!void = null,
++        /// Park record `serial` read back: its snapshot and the pool pages its rows are on (held for the caller, the
++        /// slice the pool's allocator's). error.Pending: not written or read ahead yet; error.LaneMemory: no pages now.
++        unpark: ?*const fn (ctx: *anyopaque, serial: u64) anyerror!PagedState = null,
++        /// Park record `serial` gone (its stream ended, or a later record replaced it).
++        drop_park: ?*const fn (ctx: *anyopaque, serial: u64) void = null,
++        /// Whether a park's pages are still held while it is copied out: they come back soon, so no other park goes.
++        parking: ?*const fn (ctx: *anyopaque) bool = null,
++        /// Why a park cannot be written in this load, in words (no disk tier, no writer thread); null: it can.
++        park_problem: ?*const fn (ctx: *anyopaque) ?[]const u8 = null,
+     };
+ 
++    /// A parked stream's state as the store writes it: the tokens it is named by (its position plus the lookahead),
++    /// which rows were decoded, its snapshot and its pages in token order.
++    pub const Park = struct { serial: u64, tokens: []const u32, spans: []const [2]u32, at: u32, saved: *anyopaque, pages: []const u32 };
++
+     pub fn begin(p: Prompts, q: Query, history_len: u32, shared: []const u32, owner: *anyopaque, adopt: *std.ArrayList(u32)) !Plan {
+         return p.vtable.begin(p.ctx, q, history_len, shared, owner, adopt);
+     }
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index 968ba8d80..3b1726de7 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -32,6 +32,7 @@ const memory_host = @import("lane_host_memory.zig");
+ const lane_stream = @import("lane_stream.zig");
+ const lane_halt = @import("lane_halt.zig");
+ const lane_trace = @import("lane_trace.zig");
++const preempt = @import("lane_host_preempt.zig");
+ 
+ pub const LaneHost = struct {
+     gpa: Allocator,
+@@ -96,6 +97,7 @@ pub const LaneHost = struct {
+     capacity: ?load.Source = null, // how the engine holds KV, set before start; null: no capacity group
+     kv: ?@import("kv_ledger.zig").Ledger = null, // Info.ledger's budget or the paged pool's (lane_host_ledger.zig)
+     trace: ?*lane_trace.Trace = null, // TF_LANE_TRACE=<file>, read once at start (unless set before); null: no trace
++    turns: preempt.Turns = .{}, // TENSORFOLD_PREEMPT_TURN: decoding streams park on disk for waiting requests
+ 
+     pub const ThreadInit = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque) anyerror!void };
+ 
+@@ -107,7 +109,7 @@ pub const LaneHost = struct {
+     pub fn init(gpa: Allocator, io: std.Io, core: *lanes.Engine, info_: Info) LaneHost {
+         var shown = info_.ofLanes();
+         shown.draft_sources = shown.draft_sources.ofLanes(core.cfg, shown.lanes);
+-        return .{ .gpa = gpa, .io = io, .core = core, .info_ = shown, .share = fill.decodeShare.resolved(info_.decode_share, info_.default_decode_share), .decode_cap = fill.decodeShare.capped(info_.decode_share, info_.default_decode_share), .prefix = .fromEnv(), .priority_age_ns = @import("lane_host_admit.zig").ageFromEnv(), .pressure = .fromEnv(), .srpt = .fromEnv(), .kv = ledger.of(info_) };
++        return .{ .gpa = gpa, .io = io, .core = core, .info_ = shown, .share = fill.decodeShare.resolved(info_.decode_share, info_.default_decode_share), .decode_cap = fill.decodeShare.capped(info_.decode_share, info_.default_decode_share), .prefix = .fromEnv(), .priority_age_ns = @import("lane_host_admit.zig").ageFromEnv(), .pressure = .fromEnv(), .srpt = .fromEnv(), .kv = ledger.of(info_), .turns = .fromEnv() };
+     }
+ 
+     /// A paged family's pool counts in this host's ledger, the only test its promises pass (#1943); before `start`.
+@@ -127,6 +129,7 @@ pub const LaneHost = struct {
+         errdefer lane_trace.drop(&h.trace);
+         if (h.rounds != null and !h.core.backend.pieces()) return error.PiecesUnsupported; // a drafter wrapper runs whole prompts
+         h.thread = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, run, .{h});
++        preempt.report(h);
+     }
+ 
+     /// Stops admitting, cancels what is left and joins the engine thread (after `halt`: the thread is gone already).
+@@ -319,6 +322,7 @@ pub const LaneHost = struct {
+         h.lock();
+         h.memory_lanes = null; // a lane may have freed: the next admission asks the backend for memory again
+         ledger.release(h, job); // its stream's caches are already freed (reaped, discarded or released)
++        preempt.ended(h, job);
+         load.ended(job);
+         h.unlock();
+         if (h.rounds) |rd| rd.vtable.left(rd.ctx, @intFromPtr(job));
+@@ -547,4 +551,5 @@ test {
+     _ = @import("lane_host_tests.zig");
+     _ = @import("lane_host_fetch.zig");
+     _ = @import("lane_host_cache_queue_test.zig");
++    _ = @import("lane_host_preempt.zig");
+ }
+diff --git a/zig/src/core/lane_host_admit.zig b/zig/src/core/lane_host_admit.zig
+index 759bfdcdd..9783bd0aa 100644
+--- a/zig/src/core/lane_host_admit.zig
++++ b/zig/src/core/lane_host_admit.zig
+@@ -8,6 +8,7 @@ const fetch = @import("lane_host_fetch.zig");
+ const pressure = @import("lane_host_pressure.zig");
+ const ledger = @import("lane_host_ledger.zig");
+ const Wait = @import("wait_reason.zig").Wait;
++const preempt = @import("lane_host_preempt.zig");
+ 
+ /// The queued job to admit (its index), or null to hold, each job held stores why; the caller holds the lock.
+ pub fn pick(h: *LaneHost) ?usize {
+@@ -16,7 +17,8 @@ pub fn pick(h: *LaneHost) ?usize {
+     if (!h.stale.load(.acquire)) fetch.queue(h); // disk states read ahead for queued requests, a lane free or not
+     // a stale device takes no reply: `learn.refuse` ends the queued ones instead
+     if (h.stale.load(.acquire)) return hold(h, .engine_unavailable);
+-    if (h.queued.items.len == 0 or h.admitted.items.len >= @min(h.info_.lanes, h.memory_lanes orelse h.info_.lanes)) return hold(h, .engine_busy);
++    if (h.queued.items.len == 0 or preempt.running(h) >= preempt.laneLimit(h)) return hold(h, .engine_busy);
++    if (preempt.holdsQueue(h)) return hold(h, .engine_busy); // a parked stream that parked before the head goes first
+     prefix.release(h); // requests whose awaited cut is in (or will not come) go on first
+     const now: i96 = if (h.priority_age_ns > 0) std.Io.Clock.awake.now(h.io).toNanoseconds() else 0;
+     while (true) { // a request that waits for a cut another prompt is filling stays queued, passed over
+@@ -83,7 +85,7 @@ fn chooseAt(h: *LaneHost, now: i96) ?usize {
+ }
+ 
+ /// Whether `job` fits now: the host's ledger when it has one, else the family's own pool.
+-fn fits(h: *const LaneHost, job: *const Job) bool {
++pub fn fits(h: *const LaneHost, job: *const Job) bool {
+     if (ledger.priced(h)) return ledger.fits(h, job);
+     const a = h.info_.admit.?;
+     return a.fits(a.ctx, @intCast(job.request.prompt.len), job.request.max_tokens);
+@@ -113,8 +115,7 @@ pub fn batches(h: *LaneHost) bool {
+     if (h.core.fills() and h.core.backend.vtable.many_rows == 0) return false;
+     h.lock();
+     defer h.unlock();
+-    const lanes_now = @min(h.info_.lanes, h.memory_lanes orelse h.info_.lanes);
+-    return h.queued.items.len >= 2 and lanes_now -| h.admitted.items.len >= 2;
++    return h.queued.items.len >= 2 and preempt.laneLimit(h) -| preempt.running(h) >= 2 and !preempt.holdsQueue(h);
+ }
+ 
+ /// Every queued request a lane is free for, prompts in one pass (lone and warm ones as before); false: none taken.
+diff --git a/zig/src/core/lane_host_end.zig b/zig/src/core/lane_host_end.zig
+index 193b0a18e..597f2c39c 100644
+--- a/zig/src/core/lane_host_end.zig
++++ b/zig/src/core/lane_host_end.zig
+@@ -184,7 +184,7 @@ fn again(h: *LaneHost, job: *Job, always: bool) bool {
+         break;
+     };
+     @import("lane_host_ledger.zig").release(h, job); // it promises again when it is next taken
+-    const others = h.admitted.items.len;
++    const others = @import("lane_host_preempt.zig").running(h); // a parked job holds no memory that could come back
+     // with nothing else running no memory comes back (it would wait forever), unless a state written behind still
+     // holds pages: they come back once it is copied out
+     const writing = @import("lane_host_rows.zig").writing(h);
+diff --git a/zig/src/core/lane_host_load.zig b/zig/src/core/lane_host_load.zig
+index 33b55bde7..2c8727609 100644
+--- a/zig/src/core/lane_host_load.zig
++++ b/zig/src/core/lane_host_load.zig
+@@ -18,6 +18,7 @@ pub const State = struct {
+     started: u64 = 0,
+     requeued: u64 = 0,
+     yields: u64 = 0,
++    parked: u64 = 0, // decoding streams parked on disk for a waiting request (TENSORFOLD_PREEMPT_TURN)
+     prefill_compute: u64 = 0,
+     prefill_cache: u64 = 0,
+     decode: u64 = 0,
+@@ -190,7 +191,7 @@ pub fn poolChanged(h: *LaneHost, census: ledger.Pool) void {
+ fn capacity(h: *const LaneHost) ?ledger.Capacity {
+     const c = h.capacity orelse return null;
+     const lanes: usize = @min(h.info_.lanes, h.memory_lanes orelse h.info_.lanes);
+-    return .{ .mode = c.mode, .lanes_free = @intCast(lanes -| h.admitted.items.len) };
++    return .{ .mode = c.mode, .lanes_free = @intCast(lanes -| @import("lane_host_preempt.zig").running(h)) };
+ }
+ 
+ /// A request the host took ends failed for `why`; the caller does not hold the host mutex.
+@@ -230,14 +231,16 @@ fn requests(h: *const LaneHost) ledger.Requests {
+     }
+     const left = filling(h);
+     return .{
+-        .running = @intCast(h.admitted.items.len),
++        .running = @intCast(@import("lane_host_preempt.zig").running(h)),
+         .waiting = @intCast(h.queued.items.len),
++        .parked_turns = @intCast(h.turns.parked),
+         .waiting_prompt_tokens = waiting_tokens,
+         .filling_left = left,
+         .fill_unknown = left == null,
+         .started = h.load.started,
+         .requeued = h.load.requeued,
+         .yields = h.load.yields,
++        .parked = h.load.parked,
+         .waiting_by_reason = by_reason,
+         .failures = h.load.failures,
+         .restore_fallbacks = h.load.restore_fallbacks,
+diff --git a/zig/src/core/lane_host_preempt.zig b/zig/src/core/lane_host_preempt.zig
+new file mode 100644
+index 000000000..fc60a3fb9
+--- /dev/null
++++ b/zig/src/core/lane_host_preempt.zig
+@@ -0,0 +1,257 @@
++//! TENSORFOLD_PREEMPT_TURN: when a request waits for a lane, a decoding stream past its turn parks on disk and later
++//! comes back exact, so more conversations than fit take turns instead of queueing behind the ones that run.
++const std = @import("std");
++const LaneHost = @import("lane_host.zig").LaneHost;
++const Job = LaneHost.Job;
++const admit = @import("lane_host_admit.zig");
++const pressure = @import("lane_host_pressure.zig");
++const ledger = @import("lane_host_ledger.zig");
++
++/// The host's turns: their length and the parked jobs, counted under the host lock (engine thread writes).
++pub const Turns = struct {
++    turn: u32 = 0, // tokens a stream decodes before a waiting request may park it (0: off)
++    parked: usize = 0, // admitted jobs parked now: they hold no lane
++    parks: u64 = 0,
++    unparks: u64 = 0,
++    refused: u64 = 0, // parks the backend refused (a full disk, a spent budget): requests queue as before meanwhile
++    retry_ns: i96 = 0, // after a refused park, no park before this
++
++    /// TENSORFOLD_PREEMPT_TURN in tokens; unset, 0 or unreadable is off.
++    pub fn fromEnv() Turns {
++        return .{ .turn = @import("sys").environment.read(u32, "TENSORFOLD_PREEMPT_TURN", 0) catch 0 };
++    }
++};
++
++/// A job's place in the turns: parked or running, since when, and its reply's length when its turn began.
++pub const Swap = struct {
++    parked: bool = false,
++    since: ?i96 = null, // parked: when it parked (its place among waiters); running: when its turn began (null: first token)
++    from: usize = 0, // tokens emitted when its turn began
++    waited: bool = false, // parked: its return waited for its record (logged once)
++    waited_ns: i96 = 0, // when its return first waited, and when the watchdog last said so
++    warned_ns: i96 = 0,
++};
++
++/// A return that waits this long for its record says so again, each time this long passes.
++const watchdog_ns: i96 = 10 * std.time.ns_per_s;
++
++/// After a refused park, the time requests queue as before; the next park tries the disk again.
++// ponytail: a fixed back-off; read the backend's free space and budget instead if refusals come in bursts
++const retry_ns: i96 = 10 * std.time.ns_per_s;
++
++/// Whether the host takes turns: the setting is on and nothing turns parks off (`problem`).
++pub fn on(h: *const LaneHost) bool {
++    return h.turns.turn > 0 and problem(h) == null;
++}
++
++/// Why parks cannot work on this host, in words: a backend without park, or one whose load lacks what a park
++/// writes into (its own words); null: they can. A byte ledger is no reason: a park gives its lease back.
++pub fn problem(h: *const LaneHost) ?[]const u8 {
++    const b = h.core.backend;
++    if (b.vtable.park == null or b.vtable.unpark == null) return "the backend cannot park a stream";
++    if (b.vtable.park_problem) |f| if (f(b.ptr)) |why| return why;
++    return null;
++}
++
++/// At start, with the setting given: one line saying whether turns are on, and what turns them off if not.
++pub fn report(h: *const LaneHost) void {
++    if (h.turns.turn == 0 or @import("builtin").is_test) return;
++    if (problem(h)) |why| {
++        std.log.warn("turns: off although TENSORFOLD_PREEMPT_TURN={d}: {s}", .{ h.turns.turn, why });
++    } else std.log.info("turns: on: a decoding stream parks on disk after {d} tokens when a request waits for a lane or pool room", .{h.turns.turn});
++}
++
++/// Parks and returns each logged at info level, the first this many of each.
++const logged = 8;
++
++/// Admitted jobs holding a lane: parked ones hold none.
++pub fn running(h: *const LaneHost) usize {
++    return h.admitted.items.len - h.turns.parked;
++}
++
++/// The lanes admission may fill now.
++pub fn laneLimit(h: *const LaneHost) usize {
++    return @min(h.info_.lanes, h.memory_lanes orelse h.info_.lanes);
++}
++
++/// Whether `job`'s caches fit now: the host's ledger or the family's pool, when either is counted; else lanes alone.
++fn fits(h: *const LaneHost, job: *const Job) bool {
++    if (h.info_.admit == null and !ledger.priced(h)) return true;
++    return admit.fits(h, job);
++}
++
++/// The parked job that parked first (the caller holds the lock).
++fn oldestParked(h: *const LaneHost) ?*Job {
++    var best: ?*Job = null;
++    for (h.admitted.items) |j| if (j.swap.parked) {
++        if (best == null or j.swap.since.? < best.?.swap.since.?) best = j;
++    };
++    return best;
++}
++
++/// The first queued request that waits on admission itself, not on another prompt's cut or its disk read.
++fn queueHead(h: *const LaneHost) ?*Job {
++    for (h.queued.items) |j| switch (j.wait_reason) {
++        .prefix_cut, .state_read => continue,
++        else => return j,
++    };
++    return null;
++}
++
++/// Whether the oldest parked job goes before the queue's head: it parked before the head arrived (lock held).
++pub fn holdsQueue(h: *const LaneHost) bool {
++    if (h.turns.parked == 0) return false;
++    const p = oldestParked(h) orelse return false;
++    const head = queueHead(h) orelse return true;
++    return p.swap.since.? <= head.submitted;
++}
++
++/// Before admission: parked jobs come back, oldest first, while each is ahead of the queue and finds a lane and room.
++pub fn resumeParked(h: *LaneHost) void {
++    if (h.turns.parked == 0) return;
++    while (true) {
++        h.lock();
++        const job = oldestParked(h);
++        const go = if (job) |j| holdsQueue(h) and running(h) < laneLimit(h) and fits(h, j) else false;
++        h.unlock();
++        if (!go or !unpark(h, job.?)) return;
++    }
++}
++
++/// After admission: a request still waits for a lane or room, so the stream whose turn began first parks, if due.
++pub fn yieldTurn(h: *LaneHost) void {
++    if (!on(h)) return;
++    const now = std.Io.Clock.awake.now(h.io).toNanoseconds();
++    if (now < h.turns.retry_ns) return;
++    const b = h.core.backend;
++    if (b.vtable.park_busy) |busy| if (busy(b.ptr)) return; // the last park's memory is not back yet: the waiter takes it
++    h.lock();
++    const waits = waiting(h);
++    h.unlock();
++    if (!waits) return;
++    var victim: ?*Job = null;
++    for (h.admitted.items) |j| if (due(h, j)) {
++        if (victim == null or turnBegan(j) < turnBegan(victim.?)) victim = j;
++    };
++    const job = victim orelse return; // every stream is inside its turn: the request waits, as before
++    if (job.stream.inflight != null) {
++        job.stream.mode = .drain; // its next round lands the step it queued ahead and queues none
++        return;
++    }
++    park(h, job, now);
++}
++
++/// Whether a request waits for capacity alone: a parked job or a foreground head that no lane or room takes (lock held).
++fn waiting(h: *const LaneHost) bool {
++    if (pressure.holds(h) or h.disk.holding() or h.stale.load(.acquire) or h.closing.load(.acquire)) return false;
++    const full = running(h) >= laneLimit(h);
++    if (oldestParked(h)) |p| if (full or !fits(h, p)) return true;
++    const head = queueHead(h) orelse return false;
++    if (head.request.background) return false;
++    return switch (head.wait_reason) {
++        .engine_busy, .pool_room, .ledger_bytes => full or !fits(h, head),
++        else => false,
++    };
++}
++
++/// A stream that may park: decoding in the lane core, not held for its reader, its turn's tokens emitted.
++fn due(h: *const LaneHost, job: *const Job) bool {
++    if (!job.started or job.prefilled == null or job.swap.parked or job.stream.finished) return false;
++    if (job.stream.paused or h.lone_job == job) return false;
++    return job.stream.emitted().len -| job.swap.from >= h.turns.turn;
++}
++
++fn turnBegan(job: *const Job) i96 {
++    return job.swap.since orelse job.prefilled.?;
++}
++
++/// Out of the rounds and onto disk; a refusal puts it straight back and holds parks off for a while.
++fn park(h: *LaneHost, job: *Job, now: i96) void {
++    const s = &job.stream;
++    if (!h.core.detach(s)) return;
++    const b = h.core.backend;
++    b.vtable.park.?(b.ptr, s) catch |e| {
++        if (e == error.Pending) { // not at a point it can park yet: back in the rounds, asked again next turn
++            h.core.adopt(s) catch {
++                _ = h.drop(job, "out of memory");
++            };
++            return;
++        }
++        h.turns.refused += 1;
++        h.turns.retry_ns = now + retry_ns;
++        std.log.warn("preemption: a stream could not park ({s}): requests queue as before for {d} s", .{ @errorName(e), @divTrunc(retry_ns, std.time.ns_per_s) });
++        h.core.adopt(s) catch {
++            _ = h.drop(job, "out of memory");
++        };
++        return;
++    };
++    h.lock();
++    job.swap = .{ .parked = true, .since = now, .from = job.swap.from };
++    h.turns.parked += 1;
++    h.turns.parks += 1;
++    h.load.parked += 1;
++    h.memory_lanes = null; // its lane freed: the next admission asks the backend for memory again
++    ledger.release(h, job); // its bytes go back with its lane; it promises them again to come back
++    const n = h.turns.parks;
++    const parked = h.turns.parked;
++    h.unlock();
++    if (n <= logged) std.log.info("turns: request {d} parked after {d} tokens ({d} parked now){s}", .{ job.seq, job.stream.emitted().len, parked, tail(n) });
++}
++
++fn tail(n: u64) []const u8 {
++    return if (n == logged) "; later ones are counted in requests_parked_total" else "";
++}
++
++/// Back from disk into a lane and the rounds; false when it stays parked (no room yet, its read not in).
++fn unpark(h: *LaneHost, job: *Job) bool {
++    const b = h.core.backend;
++    if (ledger.priced(h)) { // its bytes first, as a queued request promises them when it is taken
++        h.lock();
++        const promised = ledger.promise(h, job);
++        h.unlock();
++        if (!promised) return false;
++    }
++    b.vtable.unpark.?(b.ptr, &job.stream) catch |e| switch (e) {
++        error.LaneMemory, error.Pending => {
++            if (e == error.Pending) {
++                const now = std.Io.Clock.awake.now(h.io).toNanoseconds();
++                if (!job.swap.waited) {
++                    job.swap = .{ .parked = true, .since = job.swap.since, .from = job.swap.from, .waited = true, .waited_ns = now, .warned_ns = now };
++                    std.log.info("turns: request {d} waits for its park record to be written and read before it comes back", .{job.seq});
++                } else if (now - job.swap.warned_ns >= watchdog_ns) {
++                    job.swap.warned_ns = now;
++                    std.log.warn("turns: request {d} has waited {d} s for its park record, with a lane free for it", .{ job.seq, @divTrunc(now - job.swap.waited_ns, std.time.ns_per_s) });
++                }
++            }
++            h.lock();
++            ledger.release(h, job);
++            h.unlock();
++            return false;
++        },
++        else => {
++            std.log.warn("preemption: a parked stream could not come back ({s}): its request fails", .{@errorName(e)});
++            return h.drop(job, "the request's parked state could not be read back");
++        },
++    };
++    h.core.adopt(&job.stream) catch return h.drop(job, "out of memory");
++    const now = std.Io.Clock.awake.now(h.io).toNanoseconds();
++    h.lock();
++    job.swap = .{ .since = now, .from = job.stream.emitted().len };
++    h.turns.parked -= 1;
++    h.turns.unparks += 1;
++    const n = h.turns.unparks;
++    h.unlock();
++    if (n <= logged) std.log.info("turns: request {d} came back at {d} tokens{s}", .{ job.seq, job.stream.emitted().len, if (n == logged) "; later returns are not logged" else "" });
++    return true;
++}
++
++/// A job ending while parked leaves the count (finish, under the lock); its record went with its release.
++pub fn ended(h: *LaneHost, job: *Job) void {
++    if (!job.swap.parked) return;
++    job.swap.parked = false;
++    h.turns.parked -= 1;
++}
++
++test {
++    _ = @import("lane_host_preempt_test.zig");
++}
+diff --git a/zig/src/core/lane_host_preempt_test.zig b/zig/src/core/lane_host_preempt_test.zig
+new file mode 100644
+index 000000000..60e71bcec
+--- /dev/null
++++ b/zig/src/core/lane_host_preempt_test.zig
+@@ -0,0 +1,390 @@
++//! Turns on the lanes (TENSORFOLD_PREEMPT_TURN): more requests than fit all finish, each reply the one it gives alone.
++const std = @import("std");
++const lanes = @import("lanes");
++const api = @import("engine_api.zig");
++const LaneHost = api.LaneHost;
++const Request = api.Request;
++const Reason = api.Reason;
++const gpa = std.testing.allocator;
++const io = std.testing.io;
++
++/// A client: the tokens it was sent, when the first came and when its reply ended.
++const Reader = struct {
++    mutex: std.Io.Mutex = .init,
++    tokens: std.ArrayList(u32) = .empty,
++    done: ?Reason = null,
++    first_ns: i96 = 0,
++    end_ns: i96 = 0,
++
++    fn event(ctx: *anyopaque, _: api.Id, e: *const api.Event) void {
++        const r: *Reader = @ptrCast(@alignCast(ctx));
++        r.mutex.lockUncancelable(io);
++        defer r.mutex.unlock(io);
++        const now = std.Io.Clock.awake.now(io).toNanoseconds();
++        switch (e.*) {
++            .tokens => |t| {
++                if (r.tokens.items.len == 0) r.first_ns = now;
++                r.tokens.appendSlice(gpa, t) catch {};
++            },
++            .finished => |f| {
++                r.done = f.reason;
++                r.end_ns = now;
++            },
++            else => {},
++        }
++    }
++    fn finished(r: *Reader) ?Reason {
++        r.mutex.lockUncancelable(io);
++        defer r.mutex.unlock(io);
++        return r.done;
++    }
++    fn count(r: *Reader) usize {
++        r.mutex.lockUncancelable(io);
++        defer r.mutex.unlock(io);
++        return r.tokens.items.len;
++    }
++    fn wait(r: *Reader) Reason {
++        while (true) {
++            if (r.finished()) |d| return d;
++            std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
++        }
++    }
++};
++
++/// A fake pool counted in rows: a lane takes its prompt and reply's rows, as a family's pages at admission.
++const Pool = struct {
++    free: usize,
++
++    fn fits(ctx: *anyopaque, rows: u32, max_tokens: u32) bool {
++        const p: *Pool = @ptrCast(@alignCast(ctx));
++        return p.free >= @as(usize, rows) + max_tokens;
++    }
++    fn take(ctx: *anyopaque, s: *lanes.Stream) anyerror!void {
++        const p: *Pool = @ptrCast(@alignCast(ctx));
++        const rows = s.prompt_len + s.max_new;
++        if (p.free < rows) return error.LaneMemory;
++        p.free -= rows;
++    }
++    fn give(ctx: *anyopaque, s: *lanes.Stream) void {
++        const p: *Pool = @ptrCast(@alignCast(ctx));
++        p.free += s.prompt_len + s.max_new;
++    }
++};
++
++/// `turn` 0: off. `pool`: rows the fake pool holds (null: lanes alone bound the streams).
++/// `ledger`: a byte ledger of this many rows prices each request (prompt plus reply rows), as Info.ledger does.
++const Options = struct { lanes: u32 = 1, turn: u32 = 0, drafted: bool = false, pool: ?usize = null, busy: usize = 0, ledger: ?u64 = null, problem: ?[]const u8 = null };
++
++/// A byte ledger's price of a request: one byte a row of its prompt and reply.
++fn priceRows(_: *anyopaque, p: u32, most: u32) u64 {
++    return @as(u64, p) + most;
++}
++
++const Rig = struct {
++    cfg: lanes.Config,
++    target: lanes.fake.Fake,
++    clock: lanes.fake.FixedClock = .{},
++    core: lanes.Engine,
++    host: LaneHost,
++    pool: Pool = .{ .free = 0 },
++    stopped: bool = false,
++
++    fn init(r: *Rig, o: Options) !void {
++        var costs: [16]lanes.config.Cost = undefined;
++        for (&costs, 1..) |*c, w| c.* = .{ .width = @intCast(w), .ms = 5.0 + 0.8 * @as(f64, @floatFromInt(w)) };
++        r.cfg = if (o.drafted)
++            try lanes.Config.init(gpa, .{ .exact_width = 16, .gpu_tokens = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 4, .window_costs = &costs, .mtp_step_ms = 0.5, .hidden_rows = true, .batch_rows = 32, .max_streams = 8, .draft_streams = true }, 16, 15)
++        else
++            try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++        r.target = .{ .gpa = gpa, .busy_parks = o.busy, .park_problem = o.problem };
++        r.clock = .{};
++        r.stopped = false;
++        r.core = lanes.Engine.init(gpa, &r.cfg, r.target.parking(), r.clock.clock());
++        r.host = LaneHost.init(gpa, io, &r.core, .{ .lanes = o.lanes, .ledger = if (o.ledger) |total| .{ .ctx = r, .total = total, .cost = priceRows } else null });
++        r.host.turns = .{ .turn = o.turn };
++        if (o.pool) |rows| {
++            r.pool = .{ .free = rows };
++            r.target.reserve = .{ .ctx = &r.pool, .take = Pool.take, .give = Pool.give };
++            r.host.info_.admit = .{ .ctx = &r.pool, .fits = Pool.fits };
++        }
++        try r.host.start();
++    }
++    fn stop(r: *Rig) void {
++        if (!r.stopped) r.host.stop();
++        r.stopped = true;
++    }
++    fn deinit(r: *Rig) void {
++        r.stop();
++        r.core.deinit();
++        r.target.deinit();
++        r.cfg.deinit(gpa);
++    }
++    /// The host's turn counts, read under its lock.
++    fn turns(r: *Rig) @import("lane_host_preempt.zig").Turns {
++        r.host.mutex.lockUncancelable(io);
++        defer r.host.mutex.unlock(io);
++        return r.host.turns;
++    }
++};
++
++fn prompt(i: usize) [8]u32 {
++    var p: [8]u32 = undefined;
++    for (&p, 0..) |*t, k| t.* = @intCast((i * 13 + k * 7 + 1) % lanes.fake.vocab);
++    return p;
++}
++
++/// One request alone on a one-lane host with turns off: the reference tokens (the caller frees them).
++fn reference(p: []const u32, most: u32, drafted: bool) !std.ArrayList(u32) {
++    var rig: Rig = undefined;
++    try rig.init(.{ .drafted = drafted });
++    defer rig.deinit();
++    var r: Reader = .{};
++    const req: Request = .{ .prompt = p, .max_tokens = most, .drafts = drafted };
++    try rig.host.engine().submit(1, &req, .{ .ctx = &r, .event = Reader.event });
++    try std.testing.expectEqual(Reason.length, r.wait());
++    return r.tokens;
++}
++
++const n = 6;
++const max = 240;
++
++/// As many requests as `readers` at once on `rig`, made with `o`: each reply checked against its reference.
++fn crowd(rig: *Rig, o: Options, readers: []Reader) !void {
++    const prompts = try gpa.alloc([8]u32, readers.len);
++    defer gpa.free(prompts);
++    const requests = try gpa.alloc(Request, readers.len);
++    defer gpa.free(requests);
++    const refs = try gpa.alloc(std.ArrayList(u32), readers.len);
++    defer gpa.free(refs);
++    for (prompts, requests, refs, 0..) |*p, *q, *x, i| {
++        p.* = prompt(i);
++        x.* = try reference(p, max, o.drafted);
++        q.* = .{ .prompt = p, .max_tokens = max, .drafts = o.drafted };
++    }
++    defer for (refs) |*x| x.deinit(gpa);
++    try rig.init(o);
++    errdefer rig.deinit();
++    const e = rig.host.engine();
++    for (requests, readers, 1..) |*q, *r, id| try e.submit(@intCast(id), q, .{ .ctx = r, .event = Reader.event });
++    for (readers) |*r| try std.testing.expectEqual(Reason.length, r.wait());
++    rig.stop(); // the host is done with the streams: the fake's counts are settled
++    for (readers, refs) |*r, x| try std.testing.expectEqualSlices(u32, x.items, r.tokens.items);
++}
++
++fn freeReaders(readers: *[n]Reader) void {
++    for (readers) |*r| r.tokens.deinit(gpa);
++}
++
++test "turns: more requests than lanes all finish, each reply identical to the one it gives alone" {
++    for ([_]bool{ false, true }) |drafted| {
++        var readers: [n]Reader = @splat(.{});
++        defer freeReaders(&readers);
++        var rig: Rig = undefined;
++        try crowd(&rig, .{ .lanes = 2, .turn = 24, .drafted = drafted }, &readers);
++        defer rig.deinit();
++        const t = rig.turns();
++        try std.testing.expect(t.parks >= n); // every stream took several turns
++        try std.testing.expectEqual(t.parks, t.unparks);
++        try std.testing.expectEqual(@as(usize, 0), t.parked);
++        // each row reached the disk once: a park writes only the rows added since that stream's last park
++        try std.testing.expect(rig.target.park_rows <= n * (8 + max));
++        try std.testing.expectEqual(t.parks, rig.target.park_states);
++        try std.testing.expect(rig.target.unpark_rows > rig.target.park_rows); // a return reads the whole record
++        try std.testing.expectEqual(@as(usize, 0), rig.target.records.count()); // every record went with its request
++    }
++}
++
++test "turns: off by default, the same crowd queues as before and parks nothing" {
++    var readers: [n]Reader = @splat(.{});
++    defer freeReaders(&readers);
++    var rig: Rig = undefined;
++    try crowd(&rig, .{ .lanes = 2 }, &readers);
++    defer rig.deinit();
++    try std.testing.expectEqual(@as(u64, 0), rig.turns().parks);
++    try std.testing.expectEqual(@as(u64, 0), rig.target.park_states);
++    // first come, first served: the last request starts only after an earlier one has ended
++    try std.testing.expect(readers[n - 1].first_ns > readers[0].end_ns or readers[n - 1].first_ns > readers[1].end_ns);
++}
++
++test "turns: no request starves; on one lane every request starts before any ends" {
++    var readers: [n]Reader = @splat(.{});
++    defer freeReaders(&readers);
++    var rig: Rig = undefined;
++    try crowd(&rig, .{ .lanes = 1, .turn = 16 }, &readers);
++    defer rig.deinit();
++    var last_first: i96 = 0;
++    var first_end: i96 = std.math.maxInt(i96);
++    for (&readers) |*r| {
++        last_first = @max(last_first, r.first_ns);
++        first_end = @min(first_end, r.end_ns);
++    }
++    try std.testing.expect(last_first < first_end);
++}
++
++test "turns: a full pool takes turns as full lanes do, the pool's rows all back at the end" {
++    var readers: [n]Reader = @splat(.{});
++    defer freeReaders(&readers);
++    // eight lanes, rows for two requests: the pool alone bounds the streams
++    var rig: Rig = undefined;
++    try crowd(&rig, .{ .lanes = 8, .turn = 24, .pool = 2 * (8 + max) }, &readers);
++    defer rig.deinit();
++    try std.testing.expect(rig.turns().parks >= n);
++    try std.testing.expectEqual(@as(usize, 2 * (8 + max)), rig.pool.free);
++}
++
++test "turns: a park the disk refuses leaves the stream running, and requests queue as before" {
++    var readers: [n]Reader = @splat(.{});
++    defer freeReaders(&readers);
++    var prompts: [n][8]u32 = undefined;
++    var requests: [n]Request = undefined;
++    for (0..n) |i| {
++        prompts[i] = prompt(i);
++        requests[i] = .{ .prompt = &prompts[i], .max_tokens = max };
++    }
++    var rig: Rig = undefined;
++    try rig.init(.{ .lanes = 2, .turn = 24 });
++    defer rig.deinit();
++    rig.target.fail_parks = 1000; // before any request: the engine thread reads it only once a stream is due
++    const e = rig.host.engine();
++    for (0..n) |i| try e.submit(@intCast(i + 1), &requests[i], .{ .ctx = &readers[i], .event = Reader.event });
++    for (&readers) |*r| try std.testing.expectEqual(Reason.length, r.wait());
++    rig.stop();
++    const t = rig.turns();
++    try std.testing.expectEqual(@as(u64, 0), t.parks);
++    try std.testing.expect(t.refused >= 1);
++    for (&readers, 0..) |*r, i| {
++        var x = try reference(&prompts[i], max, false);
++        defer x.deinit(gpa);
++        try std.testing.expectEqualSlices(u32, x.items, r.tokens.items);
++    }
++}
++
++test "turns: a return whose read is not in yet waits for it, then resumes exact" {
++    var readers: [n]Reader = @splat(.{});
++    defer freeReaders(&readers);
++    var prompts: [n][8]u32 = undefined;
++    var requests: [n]Request = undefined;
++    for (0..n) |i| {
++        prompts[i] = prompt(i);
++        requests[i] = .{ .prompt = &prompts[i], .max_tokens = max };
++    }
++    var rig: Rig = undefined;
++    try rig.init(.{ .lanes = 2, .turn = 24 });
++    defer rig.deinit();
++    rig.target.pending_unparks = 20;
++    const e = rig.host.engine();
++    for (0..n) |i| try e.submit(@intCast(i + 1), &requests[i], .{ .ctx = &readers[i], .event = Reader.event });
++    for (&readers) |*r| try std.testing.expectEqual(Reason.length, r.wait());
++    rig.stop();
++    try std.testing.expectEqual(@as(usize, 0), rig.target.pending_unparks);
++    try std.testing.expect(rig.turns().unparks >= 1);
++    for (&readers, 0..) |*r, i| {
++        var x = try reference(&prompts[i], max, false);
++        defer x.deinit(gpa);
++        try std.testing.expectEqualSlices(u32, x.items, r.tokens.items);
++    }
++}
++
++test "turns: a request cancelled while parked ends cancelled, its record dropped, the others unchanged" {
++    var readers: [3]Reader = @splat(.{});
++    defer for (&readers) |*r| r.tokens.deinit(gpa);
++    var prompts: [3][8]u32 = undefined;
++    var requests: [3]Request = undefined;
++    for (0..3) |i| {
++        prompts[i] = prompt(i);
++        requests[i] = .{ .prompt = &prompts[i], .max_tokens = 600 };
++    }
++    var rig: Rig = undefined;
++    try rig.init(.{ .lanes = 1, .turn = 16 });
++    defer rig.deinit();
++    const e = rig.host.engine();
++    for (0..3) |i| try e.submit(@intCast(i + 1), &requests[i], .{ .ctx = &readers[i], .event = Reader.event });
++    // the first request's turn ends while the others wait: it parks
++    const parked: api.Id = while (true) {
++        rig.host.mutex.lockUncancelable(io);
++        const id: ?api.Id = for (rig.host.admitted.items) |j| {
++            if (j.swap.parked) break j.id;
++        } else null;
++        rig.host.mutex.unlock(io);
++        if (id) |x| break x;
++        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
++    };
++    e.cancel(parked);
++    try std.testing.expectEqual(Reason.cancelled, readers[parked - 1].wait());
++    for (&readers, 1..) |*r, id| if (id != parked) try std.testing.expectEqual(Reason.length, r.wait());
++    rig.stop();
++    try std.testing.expectEqual(@as(usize, 0), rig.turns().parked);
++    try std.testing.expectEqual(@as(usize, 0), rig.target.records.count());
++    for (&readers, 0..) |*r, i| if (i + 1 != parked) {
++        var x = try reference(&prompts[i], 600, false);
++        defer x.deinit(gpa);
++        try std.testing.expectEqualSlices(u32, x.items, r.tokens.items);
++    };
++}
++
++test "turns: status counts a parked request as parked, not running, and every request in one count" {
++    var readers: [3]Reader = @splat(.{});
++    defer for (&readers) |*r| r.tokens.deinit(gpa);
++    var prompts: [3][8]u32 = undefined;
++    var requests: [3]Request = undefined;
++    for (0..3) |i| {
++        prompts[i] = prompt(i);
++        requests[i] = .{ .prompt = &prompts[i], .max_tokens = 600 };
++    }
++    var rig: Rig = undefined;
++    try rig.init(.{ .lanes = 1, .turn = 16 });
++    defer rig.deinit();
++    const e = rig.host.engine();
++    for (0..3) |i| try e.submit(@intCast(i + 1), &requests[i], .{ .ctx = &readers[i], .event = Reader.event });
++    var saw_parked = false;
++    var buf: [64]u32 = undefined;
++    while (readers[0].finished() == null or readers[1].finished() == null or readers[2].finished() == null) {
++        var s: api.Status = .{};
++        e.status(&s, &buf);
++        try std.testing.expect(s.running <= 1); // one lane: a parked request never counts as running
++        try std.testing.expect(s.running + s.waiting + s.parked_turns <= 3);
++        saw_parked = saw_parked or s.parked_turns > 0;
++        std.Io.sleep(io, .fromMicroseconds(200), .awake) catch {};
++    }
++    try std.testing.expect(saw_parked);
++}
++
++test "turns: while a park's memory is still being copied out, no other stream parks; every reply is still exact" {
++    var readers: [n]Reader = @splat(.{});
++    defer freeReaders(&readers);
++    var rig: Rig = undefined;
++    try crowd(&rig, .{ .lanes = 2, .turn = 24, .busy = 3 }, &readers);
++    defer rig.deinit();
++    try std.testing.expect(rig.target.busy_asked > 0); // the scheduler asked and waited
++    try std.testing.expect(rig.turns().parks >= n);
++}
++
++test "turns: the Spark's shape, 30 requests on 15 lanes with the pool the limit, all finish exact and many park" {
++    var readers: [30]Reader = @splat(.{});
++    defer for (&readers) |*r| r.tokens.deinit(gpa);
++    var rig: Rig = undefined;
++    try crowd(&rig, .{ .lanes = 15, .turn = 24, .pool = 10 * (8 + max) }, &readers);
++    defer rig.deinit();
++    try std.testing.expect(rig.turns().parks >= 20);
++    try std.testing.expectEqual(@as(usize, 10 * (8 + max)), rig.pool.free);
++}
++
++test "turns: with a byte ledger pricing the streams a park gives its lease back and a return promises it again" {
++    var readers: [30]Reader = @splat(.{});
++    defer for (&readers) |*r| r.tokens.deinit(gpa);
++    var rig: Rig = undefined;
++    try crowd(&rig, .{ .lanes = 15, .turn = 24, .ledger = 10 * (8 + max) }, &readers);
++    defer rig.deinit();
++    try std.testing.expect(rig.turns().parks >= 20);
++    try std.testing.expectEqual(@as(u64, 0), rig.host.kv.?.promised); // every lease back, none promised twice
++}
++
++test "turns: a backend whose load cannot park (no disk tier) takes no turns, and says why" {
++    var readers: [n]Reader = @splat(.{});
++    defer freeReaders(&readers);
++    var rig: Rig = undefined;
++    try crowd(&rig, .{ .lanes = 2, .turn = 24, .problem = "no disk tier" }, &readers);
++    defer rig.deinit();
++    try std.testing.expectEqual(@as(u64, 0), rig.turns().parks);
++    try std.testing.expectEqualStrings("no disk tier", @import("lane_host_preempt.zig").problem(&rig.host).?);
++}
+diff --git a/zig/src/core/lane_host_run.zig b/zig/src/core/lane_host_run.zig
+index 34537aa37..2da89bf76 100644
+--- a/zig/src/core/lane_host_run.zig
++++ b/zig/src/core/lane_host_run.zig
+@@ -13,6 +13,7 @@ const scoring = @import("lane_host_score.zig");
+ const memory_host = @import("lane_host_memory.zig");
+ const lane_trace = @import("lane_trace.zig");
+ const admit = @import("lane_host_admit.zig");
++const preempt = @import("lane_host_preempt.zig");
+ 
+ pub fn run(h: *LaneHost) void {
+     defer scoring.close(h);
+@@ -36,7 +37,9 @@ fn loop(comptime memory: bool, h: *LaneHost) void {
+         scoring.answer(h);
+         learn.refuse(h);
+         if (memory) memory_host.answerOneInFlight(h);
++        preempt.resumeParked(h);
+         while (h.admitOne()) {}
++        preempt.yieldTurn(h);
+         fill.run(h);
+         h.core.sweep() catch |err| {
+             ends.failRound(h, err);
+@@ -72,7 +75,7 @@ fn loop(comptime memory: bool, h: *LaneHost) void {
+                 continue;
+             }
+             if (@import("lane_activity.zig").idleRows(h, &activity)) continue;
+-            if (h.cancels.items.len == 0 and (!memory or h.mem_ops.asks.items.len == 0) and (h.queued.items.len == 0 or h.admitted.items.len >= h.info_.lanes or admit.holds(h)))
++            if (h.cancels.items.len == 0 and (!memory or h.mem_ops.asks.items.len == 0) and (h.queued.items.len == 0 or preempt.running(h) >= h.info_.lanes or admit.holds(h)))
+                 h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
+             h.unlock();
+             continue;
+diff --git a/zig/src/core/lane_host_status.zig b/zig/src/core/lane_host_status.zig
+index 46e2ec18e..b56f4e140 100644
+--- a/zig/src/core/lane_host_status.zig
++++ b/zig/src/core/lane_host_status.zig
+@@ -47,6 +47,7 @@ pub fn read(ctx: *anyopaque, out: *api.Status, stream_tokens: []u32) void {
+         .healthy = !h.closing.load(.acquire) and !h.stale.load(.acquire) and (if (h.health) |source| source.read(source.ctx) else true),
+         .running = @intCast(s.running),
+         .waiting = @intCast(s.waiting),
++        .parked_turns = @intCast(s.parked),
+         .decode_tokens_per_second = @as(f64, @floatFromInt(tokens)) / 2.0,
+         .prefill_tokens_per_second = if (now - s.prefill_at <= window_ns) s.prefill_rate else 0,
+         .streams = n,
+@@ -111,6 +112,7 @@ pub const Snapshot = struct {
+     live_len: usize = 0,
+     running: usize = 0,
+     waiting: usize = 0,
++    parked: usize = 0,
+     prefill_rate: f64 = 0,
+     prefill_at: i96 = 0,
+     generation_tokens: u64 = 0,
+@@ -142,8 +144,9 @@ pub fn publish(h: *LaneHost) void {
+     h.st.snap = .{
+         .slot = slot,
+         .live_len = len,
+-        .running = h.admitted.items.len,
++        .running = @import("lane_host_preempt.zig").running(h),
+         .waiting = h.queued.items.len,
++        .parked = h.turns.parked,
+         .prefill_rate = h.st.prefill_rate,
+         .prefill_at = h.st.prefill_at,
+         .generation_tokens = h.st.live_generated,
+diff --git a/zig/src/core/lane_job.zig b/zig/src/core/lane_job.zig
+index 5e42208fc..2eab1f96b 100644
+--- a/zig/src/core/lane_job.zig
++++ b/zig/src/core/lane_job.zig
+@@ -52,6 +52,7 @@ pub const Job = struct {
+     memory_prompt: []u32 = &.{}, // [M virtual prefix zeros ++ stripped user prompt] (gpa-owned)
+     memory_refused: bool = false, // its memory prefix could not be restored: it runs its own prompt instead
+     memory_version: ?u64 = null, // the published memory version its routing saw, which its reply reports
++    swap: @import("lane_host_preempt.zig").Swap = .{}, // its turns on a lane (TENSORFOLD_PREEMPT_TURN)
+ 
+     /// Record first admission once (a family planner's too, a yielding background pass's kept) and clear its wait.
+     pub fn noteAdmission(job: *Job) void {
+diff --git a/zig/src/core/lanes/backend.zig b/zig/src/core/lanes/backend.zig
+index 4008d7d8c..fc9f4fefe 100644
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -182,8 +182,18 @@ pub const Backend = struct {
+         prompt_rows: bool = false,
+         /// The backend stores `Stream.fill_at` as its pass runs: the status reader may count its fill totals.
+         reports_fill: bool = false,
+-        /// The stream left the rounds: free its caches and held drafts.
++        /// The stream left the rounds: free its caches and held drafts (a parked stream's: its record on disk).
+         release: *const fn (ptr: *anyopaque, s: *Stream) void,
++        /// TENSORFOLD_PREEMPT_TURN: a detached stream's caches leave the device for disk and its lane is freed; on an
++        /// error they stay in place, the stream unchanged. Rows written at its last park are not written again.
++        park: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
++        /// A parked stream's caches back in a lane, bit for bit as they left (`cache_len` and `pending` unchanged).
++        /// error.LaneMemory: no room yet; error.Pending: its read is not in yet. Both leave it parked.
++        unpark: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
++        /// Whether a park still holds memory while its caches are copied out: it comes back soon, so no other park.
++        park_busy: ?*const fn (ptr: *anyopaque) bool = null,
++        /// Why a park cannot work in this load (a store, disk tier or writer it needs is off), in words; null: it can.
++        park_problem: ?*const fn (ptr: *anyopaque) ?[]const u8 = null,
+         /// A prompt in pieces between rounds (`Rounds`) instead of `prefill`: begin, pieces, finish; null: whole only.
+         begin: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!Begun = null,
+         piece: ?*const fn (ptr: *anyopaque, s: *Stream, start: u64, end: u64, save: bool) anyerror!void = null,
+diff --git a/zig/src/core/lanes/fake.zig b/zig/src/core/lanes/fake.zig
+index aa74f50fa..a8551e831 100644
+--- a/zig/src/core/lanes/fake.zig
++++ b/zig/src/core/lanes/fake.zig
+@@ -94,11 +94,24 @@ pub const Fake = struct {
+     head_accepts: ?usize = null, // head drafts a round right before one wrong (null: one in five wrong)
+     keep_calls: usize = 0, // backend keep calls, including fully accepted lone windows when opted in
+     full_keeps: usize = 0, // of those, windows kept whole (every row accepted): main never makes these
++    records: std.AutoHashMapUnmanaged(*Stream, Record) = .empty, // `parking`'s fake disk: a record a stream that parked
++    park_rows: u64 = 0, // rows parks wrote, every stream together (each row once)
++    park_states: u64 = 0, // a record's own part written, once a park
++    unpark_rows: u64 = 0, // rows unparks read back
++    fail_parks: usize = 0, // the next this many parks fail with error.DiskFull, as a full disk does
++    pending_unparks: usize = 0, // the next this many unparks answer error.Pending, as a read still in flight does
++    busy_parks: usize = 0, // after each park, park_busy answers true this many times, as a copy out still going does
++    busy_left: usize = 0,
++    busy_asked: usize = 0, // park_busy calls that answered true
++    park_problem: ?[]const u8 = null, // what `parking`'s park_problem answers (null: parks can work)
+ 
+     pub fn deinit(x: *Fake) void {
+         var it = x.lanes.valueIterator();
+         while (it.next()) |l| freeLane(x.gpa, l);
+         x.lanes.deinit(x.gpa);
++        var records = x.records.valueIterator();
++        while (records.next()) |r| r.rows.deinit(x.gpa);
++        x.records.deinit(x.gpa);
+         x.drawn.deinit(x.gpa);
+         x.ring.deinit(x.gpa);
+     }
+@@ -113,6 +126,11 @@ pub const Fake = struct {
+         return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .features = features, .release = release, .first_row = firstRow, .alternatives = alternatives, .held = heldDrafts, .reports_fill = true }, .chunk_invariant = true };
+     }
+ 
++    /// The target whose streams may park on its fake disk and come back (TENSORFOLD_PREEMPT_TURN).
++    pub fn parking(x: *Fake) be.Backend {
++        return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .features = features, .release = release, .first_row = firstRow, .alternatives = alternatives, .held = heldDrafts, .reports_fill = true, .park = park, .unpark = unpark, .park_busy = parkBusy, .park_problem = parkProblem }, .chunk_invariant = true };
++    }
++
+     /// The same target taking several prompts in one pass (`prefill_many`).
+     pub fn batched(x: *Fake) be.Backend {
+         return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .prefill_many = prefillMany, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .features = features, .release = release, .first_row = firstRow, .reports_fill = true }, .chunk_invariant = true };
+@@ -544,10 +562,71 @@ pub const Fake = struct {
+             freeLane(x.gpa, &l);
+             if (x.reserve) |r| r.give(r.ctx, s);
+         }
++        if (x.records.fetchRemove(s)) |kv| {
++            var r = kv.value;
++            r.rows.deinit(x.gpa);
++        }
+         if (x.release_hook) |hook| hook(x.release_hook_ctx.?, s);
+     }
+ };
+ 
++/// A stream's record on the fake disk: its rows, each written once, and whether it is parked now.
++const Record = struct { rows: std.ArrayList(u32) = .empty, parked: bool = false };
++
++/// The lane's rows past its record's go to disk (rows below never change), then the lane and its caches are freed.
++fn park(ptr: *anyopaque, s: *Stream) anyerror!void {
++    const x: *Fake = @ptrCast(@alignCast(ptr));
++    if (x.fail_parks > 0) {
++        x.fail_parks -= 1;
++        return error.DiskFull;
++    }
++    const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
++    if (l.history.items.len != s.cache_len) return error.PositionMismatch; // detached: every row but the pending token's
++    const got = try x.records.getOrPut(x.gpa, s);
++    if (!got.found_existing) got.value_ptr.* = .{};
++    const r = got.value_ptr;
++    const old = r.rows.items.len;
++    if (old > l.history.items.len or !std.mem.eql(u32, r.rows.items, l.history.items[0..old])) return error.RowsChanged;
++    try r.rows.appendSlice(x.gpa, l.history.items[old..]);
++    x.park_rows += l.history.items.len - old;
++    x.park_states += 1;
++    x.busy_left = x.busy_parks;
++    r.parked = true;
++    var kv = x.lanes.fetchRemove(s).?;
++    Fake.freeLane(x.gpa, &kv.value);
++    if (x.reserve) |res| res.give(res.ctx, s);
++}
++
++fn parkProblem(ptr: *anyopaque) ?[]const u8 {
++    const x: *Fake = @ptrCast(@alignCast(ptr));
++    return x.park_problem;
++}
++
++fn parkBusy(ptr: *anyopaque) bool {
++    const x: *Fake = @ptrCast(@alignCast(ptr));
++    if (x.busy_left == 0) return false;
++    x.busy_left -= 1;
++    x.busy_asked += 1;
++    return true;
++}
++
++/// A new lane whose rows are read back from the record alone (the parked lane's memory is gone).
++fn unpark(ptr: *anyopaque, s: *Stream) anyerror!void {
++    const x: *Fake = @ptrCast(@alignCast(ptr));
++    if (x.pending_unparks > 0) {
++        x.pending_unparks -= 1;
++        return error.Pending;
++    }
++    const r = x.records.getPtr(s) orelse return error.UnknownStream;
++    if (!r.parked) return error.UnknownStream;
++    if (x.memory_lanes) |n| if (x.lanes.count() >= n) return error.LaneMemory;
++    const got = try x.newLane(s);
++    got.value_ptr.* = .{};
++    try got.value_ptr.history.appendSlice(x.gpa, r.rows.items);
++    x.unpark_rows += r.rows.items.len;
++    r.parked = false;
++}
++
+ /// Round times from a fixed cost model, so tests decide depth the same way every run.
+ pub const FixedClock = struct {
+     calls: u64 = 0,
+diff --git a/zig/src/core/load_ledger.zig b/zig/src/core/load_ledger.zig
+index fda1bf176..ce5c19ff6 100644
+--- a/zig/src/core/load_ledger.zig
++++ b/zig/src/core/load_ledger.zig
+@@ -15,6 +15,8 @@ pub const Mode = enum { window, paged, mixed };
+ pub const Requests = struct {
+     running: u32 = 0,
+     waiting: u32 = 0,
++    /// Requests parked on disk until their next turn (TENSORFOLD_PREEMPT_TURN): in neither count above.
++    parked_turns: u32 = 0,
+     waiting_prompt_tokens: u64 = 0,
+     /// Prompt tokens left in the passes filling now: 0 when none fills, null when one fills without progress.
+     filling_left: ?u64 = 0,
+@@ -22,6 +24,8 @@ pub const Requests = struct {
+     started: u64 = 0,
+     requeued: u64 = 0,
+     yields: u64 = 0,
++    /// Decoding streams that parked on disk so a waiting request could take their lane (TENSORFOLD_PREEMPT_TURN).
++    parked: u64 = 0,
+     /// The queued requests by their stored wait reason: they sum to `waiting`.
+     waiting_by_reason: [reasons.waits]u32 = @splat(0),
+     /// Requests the host took and ended failed, by reason.
+@@ -225,6 +229,7 @@ fn fold(base: *Groups, cur: Groups) void {
+         b.started += r.started;
+         b.requeued += r.requeued;
+         b.yields += r.yields;
++        b.parked += r.parked;
+         for (&b.failures, r.failures) |*x, y| x.* += y;
+         b.restore_fallbacks += r.restore_fallbacks;
+     }
+@@ -237,6 +242,7 @@ fn addRequests(r: Requests, base: Requests) Requests {
+     out.started += base.started;
+     out.requeued += base.requeued;
+     out.yields += base.yields;
++    out.parked += base.parked;
+     for (&out.failures, base.failures) |*x, y| x.* += y;
+     out.restore_fallbacks += base.restore_fallbacks;
+     return out;
+diff --git a/zig/src/core/rows_all_test.zig b/zig/src/core/rows_all_test.zig
+index 806b826ca..a628f1d31 100644
+--- a/zig/src/core/rows_all_test.zig
++++ b/zig/src/core/rows_all_test.zig
+@@ -32,4 +32,5 @@ test {
+     _ = @import("rows_image_note_test.zig");
+     _ = @import("rows_seal.zig");
+     _ = @import("rows_seal_test.zig");
++    _ = @import("rows_park.zig");
+ }
+diff --git a/zig/src/core/rows_behind.zig b/zig/src/core/rows_behind.zig
+index 7a9b1a6fd..a6f6be501 100644
+--- a/zig/src/core/rows_behind.zig
++++ b/zig/src/core/rows_behind.zig
+@@ -13,6 +13,7 @@ const io = @import("rows_io.zig");
+ const seal = @import("rows_seal.zig");
+ const rows_store = @import("rows_store.zig");
+ const Rows = rows_store.Rows;
++const park = @import("rows_park.zig");
+ const Span = @import("cache_modes.zig").Span;
+ 
+ /// Pieces copied out and not yet written, at most (their bytes bounded by the staging permit too).
+@@ -32,6 +33,7 @@ pub const Handoff = struct {
+     entry: *pc.Entry,
+     release: Release,
+     pages: []const u32 = &.{}, // the pool pages it holds until its release (a page store's), freed then if no one else holds them
++    park: ?u64 = null, // a parked stream's record (rows_park.zig), by its serial
+ };
+ 
+ /// Called once, on the engine thread, when nothing reads the state any more: its last piece copied out, or the write
+@@ -204,7 +206,7 @@ pub fn open(r: *Rows) !void {
+ /// `h` waits its turn; from now on its state is the writer's until its release.
+ pub fn hand(r: *Rows, h: Handoff) void {
+     const b = r.behind.?;
+-    if (!@import("rows_write.zig").worth(r, h.entry)) return h.release.call(h.release.ctx, h.entry); // as an inline write
++    if (h.park == null and !@import("rows_write.zig").worth(r, h.entry)) return h.release.call(h.release.ctx, h.entry); // as an inline write
+     b.waiting.append(r.gpa, h) catch {
+         r.counts.skipped += 1;
+         pc.note("imprint: {d} evicted tokens stay unwritten (OutOfMemory)", .{h.entry.at});
+@@ -284,6 +286,21 @@ pub fn abort(r: *Rows) void {
+     }
+ }
+ 
++/// Park record `serial`'s write given up (its stream ended): waiting, it leaves unwritten; under way, the rest of it
++/// is not written and the writer drops its file.
++pub fn cancelPark(r: *Rows, serial: u64) void {
++    const b = r.behind orelse return;
++    for (b.waiting.items, 0..) |h, i| if (h.park == serial) {
++        _ = b.waiting.orderedRemove(i);
++        b.ended += 1;
++        h.release.call(h.release.ctx, h.entry);
++        return;
++    };
++    if (b.current) |c| if (c.job.park == serial and c.failure == null) {
++        c.failure = error.Cancelled;
++    };
++}
++
+ /// The state's abort in the ring: the writer drops its file; nothing reads the state any more.
+ fn end(b: *Behind, c: *Current) void {
+     b.pipe.push(.{ .kind = .abort, .name = c.job.name });
+@@ -317,7 +334,7 @@ pub fn wanted(r: *const Rows, n: chain.Stem) bool {
+ /// `h` made the state being written: on disk already, or past budget, cap or floor, it is released unwritten.
+ fn begin(r: *Rows, b: *Behind, h: Handoff) void {
+     const e = h.entry;
+-    const j = (sync.prepare(r, .{ .entry = e, .starts = &.{} }) catch |err| return refuse(r, b, h, err)) orelse {
++    const j = (sync.prepare(r, .{ .entry = e, .starts = &.{}, .park = h.park }) catch |err| return refuse(r, b, h, err)) orelse {
+         b.ended += 1;
+         h.release.call(h.release.ctx, e); // on disk already
+         return;
+@@ -349,6 +366,7 @@ fn failBegin(r: *Rows, b: *Behind, c: *Current, err: anyerror) void {
+ 
+ fn refuse(r: *Rows, b: *Behind, h: Handoff, err: anyerror) void {
+     b.ended += 1;
++    if (h.park) |serial| park.failed(r, serial, err);
+     r.counts.skipped += 1;
+     pc.note("imprint: {d} evicted tokens stay unwritten ({s})", .{ h.entry.at, @errorName(err) });
+     h.release.call(h.release.ctx, h.entry);
+@@ -433,7 +451,7 @@ fn reap(r: *Rows, b: *Behind) bool {
+                 r.blocks.put(r.gpa, chain.stem(op.name), .{ .bytes = op.written }) catch |err| {
+                     if (c.failure == null) c.failure = err;
+                 };
+-                r.spent(op.written);
++                if (c.job.park != null) park.spent(r, op.written) else r.spent(op.written);
+                 c.job.blocks += 1;
+             },
+             .state => if (c.failure == null) publish(r, c, op.written) catch |err| {
+@@ -450,6 +468,14 @@ fn publish(r: *Rows, c: *Current, bytes: u64) !void {
+     const j = c.job;
+     var s: rows_store.State = .{ .name = j.name, .at = c.at, .tokens = c.tokens, .spans = c.spans, .starts = j.starts, .own = bytes, .rows = 0, .used = 0, .shared = c.shared };
+     for (j.wants) |w| s.rows += w.bytes;
++    if (j.park) |serial| { // its own list: no lookup offers it, no cap evicts it; its blocks pinned as any state's
++        try park.published(r, serial, s, j.wants);
++        park.spent(r, bytes);
++        c.tokens = &.{};
++        c.spans = &.{};
++        j.starts = &.{};
++        return;
++    }
+     try r.states.append(r.gpa, s);
+     r.spent(bytes);
+     c.tokens = &.{};
+@@ -463,6 +489,11 @@ fn publish(r: *Rows, c: *Current, bytes: u64) !void {
+ }
+ 
+ fn finish(r: *Rows, b: *Behind, c: *Current) void {
++    if (c.failure) |err| if (c.job.park) |serial| {
++        park.failed(r, serial, err);
++        // dropped after its last piece reached the writer: the file may be whole on disk, and no record names it now
++        rows_store.unlinkName(r.dir, c.job.name, ".st");
++    };
+     if (c.failure) |err| if (err != error.Cancelled) {
+         r.counts.failed += 1;
+         pc.note("imprint: writing {d} evicted tokens failed ({s}); they are not on disk", .{ c.at, @errorName(err) });
+diff --git a/zig/src/core/rows_park.zig b/zig/src/core/rows_park.zig
+new file mode 100644
+index 000000000..f3b59a15a
+--- /dev/null
++++ b/zig/src/core/rows_park.zig
+@@ -0,0 +1,148 @@
++//! Park records (TENSORFOLD_PREEMPT_TURN): a decoding stream's state written behind as any evicted state is, under a
++//! name of its own. Its block files are the disk tier's (named by their tokens, written once, shared with every
++//! state); the record pins them, no cap evicts it, its bytes count against its own daily allowance, and it is
++//! deleted when its stream comes back for good or ends. A record left by a crash fails the startup scan's name check
++//! and is deleted there.
++const std = @import("std");
++const pc = @import("prompt_cache.zig");
++const chain = @import("rows_chain.zig");
++const rows_store = @import("rows_store.zig");
++const behind = @import("rows_behind.zig");
++const write = @import("rows_write.zig");
++const Rows = rows_store.Rows;
++const Name = chain.Name;
++
++/// A record's write: under way, published (its state readable), or given up.
++pub const Phase = enum { writing, ready, failed };
++
++/// A record: its write, its state once published, why it failed, and whether its read ahead was asked for.
++pub const Record = struct { phase: Phase = .writing, state: ?rows_store.State = null, failure: ?anyerror = null, ahead: bool = false };
++
++/// TENSORFOLD_PREEMPT_DAILY_GIB in bytes; unset is 1 TiB a day, 0 refuses every park.
++pub fn dailyFromEnv() u64 {
++    const gib = @import("sys").environment.read(u64, "TENSORFOLD_PREEMPT_DAILY_GIB", default_gib) catch default_gib;
++    return std.math.mul(u64, gib, 1 << 30) catch std.math.maxInt(u64);
++}
++
++pub const default_gib = 1024;
++
++/// The record's state name: never a learned state's (that is the hash of its tokens), so no lookup or scan takes it.
++pub fn name(r: *const Rows, serial: u64) Name {
++    var h = std.crypto.hash.sha2.Sha256.init(.{});
++    h.update("tensorfold park 1");
++    h.update(std.mem.asBytes(&r.keying.identity));
++    h.update(std.mem.asBytes(&serial));
++    return h.finalResult();
++}
++
++/// Whether `bytes` more fit today's park allowance (the day file `parked` under the root, apart from the learning one).
++pub fn allowed(r: *const Rows, bytes: u64) bool {
++    return r.day("parked").bytes +| bytes <= r.park_daily;
++}
++
++/// `bytes` written for a record count against today's park allowance.
++pub fn spent(r: *Rows, bytes: u64) void {
++    r.addDay("parked", bytes);
++}
++
++/// `h` (its entry the stream's state, its release what gives the stream's memory back) written behind as record
++/// `serial`; error.RowsSync: the store writes synchronously and parks need the writer thread.
++pub fn hand(r: *Rows, serial: u64, h: behind.Handoff) !void {
++    if (r.behind == null) return error.RowsSync;
++    if (r.parks.contains(serial)) return error.ParkTaken;
++    try r.parks.put(r.gpa, serial, .{});
++    var x = h;
++    x.park = serial;
++    behind.hand(r, x);
++}
++
++/// Record `serial`'s write, null when there is none.
++pub fn phase(r: *const Rows, serial: u64) ?Phase {
++    return if (r.parks.get(serial)) |rec| rec.phase else null;
++}
++
++/// Why record `serial`'s write was given up (null: it was not).
++pub fn failure(r: *const Rows, serial: u64) ?anyerror {
++    return if (r.parks.get(serial)) |rec| rec.failure else null;
++}
++
++/// The writer published record `serial`: its state readable, its blocks pinned. A record dropped meanwhile goes now.
++pub fn published(r: *Rows, serial: u64, s: rows_store.State, wants: []const write.Want) !void {
++    r.ref(wants, 1);
++    const rec = r.parks.getPtr(serial) orelse {
++        var gone = s;
++        forget(r, &gone);
++        return;
++    };
++    rec.* = .{ .phase = .ready, .state = s };
++}
++
++/// The writer gave record `serial` up (a full disk, the allowance spent, a failed copy, its stream gone).
++pub fn failed(r: *Rows, serial: u64, err: anyerror) void {
++    const rec = r.parks.getPtr(serial) orelse return;
++    if (rec.phase == .writing) rec.* = .{ .phase = .failed, .failure = err };
++}
++
++/// Record `serial`'s files read ahead on the I/O thread while its stream waits; false when nothing reads ahead.
++/// Asked once a written record: a later ask is false, so a return whose read finished reads it instead of waiting on
++/// a read that is already in (the prefetcher names a read it holds whether or not it is still going).
++pub fn readAhead(r: *Rows, serial: u64) bool {
++    const f = r.fetch orelse return false;
++    const rec = r.parks.getPtr(serial) orelse return false;
++    const s = if (rec.state) |*x| x else return false;
++    if (rec.ahead) return false;
++    rec.ahead = true;
++    return f.startOf(r, s) != null;
++}
++
++/// Whether record `serial`'s read ahead is still going.
++pub fn reading(r: *Rows, serial: u64) bool {
++    const f = r.fetch orelse return false;
++    return f.pending(name(r, serial));
++}
++
++/// Record `serial` read into a new kept state of the family (its read ahead used when it is in).
++pub fn read(r: *Rows, serial: u64) !pc.Saved {
++    const rec = r.parks.getPtr(serial) orelse return error.UnknownPark;
++    return switch (rec.phase) {
++        .writing => error.Pending,
++        .failed => rec.failure orelse error.ParkFailed,
++        .ready => {
++            const saved = try @import("rows_read.zig").readState(r, &rec.state.?);
++            if (r.fetch) |f| f.forget(rec.state.?.name); // its host copy goes now: the prefetcher's reads are few
++            rec.ahead = false; // read again, a later return asks again
++            return saved;
++        },
++    };
++}
++
++/// Record `serial` gone: an unwritten one given up, a written one deleted with every block no other state names.
++pub fn drop(r: *Rows, serial: u64) void {
++    var kv = r.parks.fetchRemove(serial) orelse return;
++    if (kv.value.phase == .writing) return behind.cancelPark(r, serial);
++    if (kv.value.state) |*s| forget(r, s);
++}
++
++/// Every record dropped (the store closes).
++pub fn dropAll(r: *Rows) void {
++    var it = r.parks.iterator();
++    while (it.next()) |kv| if (kv.value_ptr.state) |*s| forget(r, s);
++    r.parks.deinit(r.gpa);
++    r.parks = .empty;
++}
++
++fn forget(r: *Rows, s: *rows_store.State) void {
++    if (r.fetch) |f| f.forget(s.name);
++    write.fence(r);
++    rows_store.unlinkName(r.dir, s.name, ".st");
++    var wants: std.ArrayList(write.Want) = .empty;
++    defer wants.deinit(r.gpa);
++    r.wantsOf(r.gpa, s, &wants) catch {};
++    r.ref(wants.items, -1);
++    Rows.freeState(r.gpa, s);
++    r.collect();
++}
++
++test {
++    _ = @import("rows_park_test.zig");
++}
+diff --git a/zig/src/core/rows_park_test.zig b/zig/src/core/rows_park_test.zig
+new file mode 100644
+index 000000000..2e0e936b9
+--- /dev/null
++++ b/zig/src/core/rows_park_test.zig
+@@ -0,0 +1,273 @@
++//! Park records: written behind under their own name, read back equal, their blocks written once, never a lookup's or
++//! the cap's, charged to their own allowance, and gone (file, unpinned blocks, memory) when dropped.
++const std = @import("std");
++const platform = @import("sys");
++const pc = @import("prompt_cache.zig");
++const rows = @import("rows_store.zig");
++const behind = rows.behind;
++const park = rows.park;
++const fake = @import("rows_fake.zig");
++const Fake = fake.Fake;
++const rmTree = @import("prompt_imprint_test.zig").rmTree;
++const testing = std.testing;
++const gpa = testing.allocator;
++
++fn root(buf: []u8, tag: []const u8) []const u8 {
++    return std.fmt.bufPrint(buf, "/tmp/tf-park-{s}-{d}", .{ tag, platform.c.getpid() }) catch unreachable;
++}
++
++/// A parked stream's state as a family hands it over: its entry and snapshot, released once.
++const Handed = struct {
++    f: *Fake,
++    entry: pc.Entry,
++    released: usize = 0,
++
++    fn make(f: *Fake, p: []const u32, at: u32) !*Handed {
++        f.prompt = p;
++        f.at = at;
++        const saved = try f.snapshots().vtable.save(f, null, at);
++        const h = try gpa.create(Handed);
++        h.* = .{ .f = f, .entry = .{ .tokens = try gpa.dupe(u32, p[0 .. at + 1]), .at = at, .saved = saved, .bytes = 0, .born = at, .used = 0, .last = &.{} } };
++        return h;
++    }
++
++    fn handoff(h: *Handed) behind.Handoff {
++        return .{ .entry = &h.entry, .release = .{ .ctx = h, .call = release } };
++    }
++
++    fn release(ctx: *anyopaque, e: *pc.Entry) void {
++        const h: *Handed = @ptrCast(@alignCast(ctx));
++        h.released += 1;
++        h.f.snapshots().vtable.drop(h.f, e.saved);
++        gpa.free(e.tokens);
++    }
++};
++
++fn files(dir: [:0]const u8, ext: []const u8) usize {
++    const d = platform.c.opendir(dir) orelse return 0;
++    defer _ = platform.c.closedir(d);
++    var n: usize = 0;
++    while (platform.c.readdir(d)) |ent| n += @intFromBool(std.mem.endsWith(u8, std.mem.sliceTo(&ent.name, 0), ext));
++    return n;
++}
++
++fn fill(out: []u32) void {
++    for (out, 0..) |*t, i| t.* = @intCast(5000 + i * 17 % 3001);
++}
++
++/// The writer's pumps until record `serial` is written or given up.
++fn settle(r: *rows.Rows, serial: u64) park.Phase {
++    while (park.phase(r, serial).? == .writing) if (!behind.pump(r)) @import("rows_io.zig").nap();
++    return park.phase(r, serial).?;
++}
++
++fn open(f: *Fake, dir: []const u8, daily: ?u64) !*rows.Rows {
++    const r = try rows.Rows.open(gpa, f.snapshots(), .{ .sync_writes = true, .root = dir, .identity = 9, .cap = 1 << 34, .floor = 0, .daily = 1 << 40, .lookahead = 1, .spill = .evicted, .park_daily = daily });
++    errdefer r.deinit();
++    try behind.open(r);
++    return r;
++}
++
++fn expectImage(f: *Fake, saved: pc.Saved, at: u32) !void {
++    const want = try gpa.alloc(u8, f.snapshots().vtable.bytes(f, at));
++    defer gpa.free(want);
++    f.build(at, want);
++    try testing.expectEqualSlices(u8, want, @as(*fake.Kept, @ptrCast(@alignCast(saved))).img);
++}
++
++test "park records: written behind under their own name, read back equal, a later park writing only new blocks" {
++    var buf: [128]u8 = undefined;
++    const dir = root(&buf, "write");
++    defer rmTree(dir);
++    var f: Fake = .{ .gpa = gpa };
++    const r = try open(&f, dir, null);
++    defer r.deinit();
++    var p: [1400]u32 = undefined;
++    fill(&p);
++    const first = try Handed.make(&f, &p, 700);
++    defer gpa.destroy(first);
++    try park.hand(r, 1, first.handoff());
++    try testing.expectEqual(park.Phase.writing, park.phase(r, 1).?);
++    try testing.expectError(error.Pending, park.read(r, 1));
++    try testing.expectEqual(park.Phase.ready, settle(r, 1));
++    try testing.expectEqual(@as(usize, 1), first.released);
++    try testing.expectEqual(@as(usize, 0), r.states.items.len); // no learned state: no lookup or cap sees it
++    try testing.expectEqual(@as(?usize, null), r.best(&p, &.{}, &.{}, 0));
++    try testing.expectEqual(@as(u64, 0), r.day("written").bytes); // the learning budget is untouched
++    const once = r.day("parked").bytes;
++    try testing.expect(once > 0);
++    const back = try park.read(r, 1);
++    defer f.snapshots().vtable.drop(&f, back);
++    try expectImage(&f, back, 700);
++    // the stream came back, ran on and parked again, longer: its first record pins its blocks until the second is
++    // written, so they are not written again
++    const second = try Handed.make(&f, &p, 1300);
++    defer gpa.destroy(second);
++    const whole = f.snapshots().vtable.bytes(&f, 1300);
++    try park.hand(r, 2, second.handoff());
++    try testing.expectEqual(park.Phase.ready, settle(r, 2));
++    park.drop(r, 1);
++    const again = r.day("parked").bytes - once;
++    try testing.expect(again < whole);
++    const back2 = try park.read(r, 2);
++    defer f.snapshots().vtable.drop(&f, back2);
++    try expectImage(&f, back2, 1300);
++    park.drop(r, 2);
++    try testing.expectEqual(@as(usize, 0), files(r.dir, ".st"));
++    try testing.expectEqual(@as(usize, 0), files(r.dir, ".blk")); // no other state named them
++}
++
++test "park records: pinned blocks outlive the learned state that shared them; the cap never evicts a record" {
++    var buf: [128]u8 = undefined;
++    const dir = root(&buf, "pin");
++    defer rmTree(dir);
++    var f: Fake = .{ .gpa = gpa };
++    const r = try open(&f, dir, null);
++    defer r.deinit();
++    var p: [900]u32 = undefined;
++    fill(&p);
++    const learned = try Handed.make(&f, &p, 512);
++    defer gpa.destroy(learned);
++    behind.hand(r, learned.handoff());
++    behind.drain(r, rows.write.nowNs() + 10 * std.time.ns_per_s);
++    try testing.expectEqual(@as(usize, 1), r.states.items.len);
++    const parked = try Handed.make(&f, &p, 800);
++    defer gpa.destroy(parked);
++    try park.hand(r, 7, parked.handoff());
++    try testing.expectEqual(park.Phase.ready, settle(r, 7));
++    // the cap takes every learned state; the record and the blocks it names stay
++    try testing.expect(!r.room(std.math.maxInt(u64) / 2));
++    try testing.expectEqual(@as(usize, 0), r.states.items.len);
++    const back = try park.read(r, 7);
++    defer f.snapshots().vtable.drop(&f, back);
++    try expectImage(&f, back, 800);
++    park.drop(r, 7);
++    try testing.expectEqual(@as(usize, 0), files(r.dir, ".blk"));
++}
++
++test "park records: past the allowance a park is refused and its memory released; dropped mid-write it is given up" {
++    var buf: [128]u8 = undefined;
++    const dir = root(&buf, "refuse");
++    defer rmTree(dir);
++    var f: Fake = .{ .gpa = gpa };
++    {
++        const r = try open(&f, dir, 1000); // far less than one record
++        defer r.deinit();
++        var p: [900]u32 = undefined;
++        fill(&p);
++        const h = try Handed.make(&f, &p, 700);
++        defer gpa.destroy(h);
++        try park.hand(r, 1, h.handoff());
++        try testing.expectEqual(park.Phase.failed, settle(r, 1));
++        try testing.expectEqual(@as(?anyerror, error.ParkAllowanceSpent), park.failure(r, 1));
++        try testing.expectError(error.ParkAllowanceSpent, park.read(r, 1));
++        try testing.expectEqual(@as(usize, 1), h.released);
++        try testing.expectEqual(@as(u64, 0), r.day("parked").bytes);
++        park.drop(r, 1);
++    }
++    {
++        const r = try open(&f, dir, null);
++        defer r.deinit();
++        var p: [900]u32 = undefined;
++        fill(&p);
++        const waits = try Handed.make(&f, &p, 600); // behind another state: dropped while it waits
++        defer gpa.destroy(waits);
++        const busy = try Handed.make(&f, &p, 800); // being written: dropped mid-write
++        defer gpa.destroy(busy);
++        try park.hand(r, 1, busy.handoff());
++        try park.hand(r, 2, waits.handoff());
++        _ = behind.pump(r);
++        park.drop(r, 2);
++        try testing.expectEqual(@as(usize, 1), waits.released);
++        park.drop(r, 1);
++        behind.drain(r, rows.write.nowNs() + 10 * std.time.ns_per_s);
++        try testing.expectEqual(@as(usize, 1), busy.released);
++        try testing.expectEqual(@as(usize, 0), r.parks.count());
++        try testing.expectEqual(@as(usize, 0), files(r.dir, ".st"));
++        try testing.expectEqual(@as(usize, 0), files(r.dir, ".part"));
++    }
++    try testing.expectEqual(@as(usize, 0), f.live);
++}
++
++test "park records: a record the store did not drop is deleted at close, and one a crash left fails the next scan" {
++    var buf: [128]u8 = undefined;
++    const dir = root(&buf, "close");
++    defer rmTree(dir);
++    var f: Fake = .{ .gpa = gpa };
++    var p: [900]u32 = undefined;
++    fill(&p);
++    var path: [1200]u8 = undefined;
++    var copy: [1200]u8 = undefined;
++    var st: [:0]const u8 = undefined;
++    {
++        const r = try open(&f, dir, null);
++        defer r.deinit();
++        const h = try Handed.make(&f, &p, 700);
++        defer gpa.destroy(h);
++        try park.hand(r, 3, h.handoff());
++        try testing.expectEqual(park.Phase.ready, settle(r, 3));
++        // a crash's leftover: a copy of the record's file that no close deletes
++        st = try rows.file.path(&path, r.dir, &rows.chain.hex(park.name(r, 3)), ".st", false);
++        const left = try std.fmt.bufPrintSentinel(&copy, "{s}/{s}.st", .{ r.dir, rows.chain.hex(rows.chain.state(r.keying, p[0..701], &.{}, &.{}, 700)) }, 0);
++        try testing.expectEqual(@as(c_int, 0), platform.c.link(st, left));
++    }
++    try testing.expect(platform.c.access(st, 0) != 0); // the close deleted the record
++    const r = try rows.Rows.open(gpa, f.snapshots(), .{ .root = dir, .identity = 9, .cap = 1 << 34, .floor = 0, .daily = 1 << 40, .lookahead = 1 });
++    defer r.deinit();
++    try testing.expectEqual(@as(usize, 0), r.states.items.len); // its name is not its tokens' hash: the scan drops it
++    try testing.expectEqual(@as(usize, 0), files(r.dir, ".st"));
++}
++
++test "park records: read ahead by serial while the stream waits, then read back from what was read" {
++    var buf: [128]u8 = undefined;
++    const dir = root(&buf, "ahead");
++    defer rmTree(dir);
++    var f: Fake = .{ .gpa = gpa };
++    const r = try open(&f, dir, null);
++    defer r.deinit();
++    const ahead = try @import("rows_prefetch.zig").make(r, testing.io, .{});
++    var p: [900]u32 = undefined;
++    fill(&p);
++    const h = try Handed.make(&f, &p, 700);
++    defer gpa.destroy(h);
++    try park.hand(r, 4, h.handoff());
++    try testing.expect(!park.readAhead(r, 4)); // nothing to read before it is written
++    try testing.expectEqual(park.Phase.ready, settle(r, 4));
++    try testing.expect(park.readAhead(r, 4));
++    while (ahead.pending(park.name(r, 4))) @import("rows_io.zig").nap();
++    const back = try park.read(r, 4);
++    defer f.snapshots().vtable.drop(&f, back);
++    try expectImage(&f, back, 700);
++    try testing.expectEqual(@as(u64, 1), ahead.snapshot().counts.used);
++    park.drop(r, 4);
++}
++
++test "park records: a burst of 20 parks, far past the staging permit, all written whole; each return waits for its own" {
++    var buf: [128]u8 = undefined;
++    const dir = root(&buf, "burst");
++    defer rmTree(dir);
++    var f: Fake = .{ .gpa = gpa };
++    const r = try rows.Rows.open(gpa, f.snapshots(), .{ .sync_writes = true, .root = dir, .identity = 9, .cap = 1 << 34, .floor = 0, .daily = 1 << 40, .lookahead = 1, .spill = .evicted, .staging_bytes = 64 << 10 });
++    defer r.deinit();
++    try behind.open(r);
++    var p: [1400]u32 = undefined;
++    fill(&p);
++    var handed: [20]*Handed = undefined;
++    for (&handed, 0..) |*h, i| {
++        h.* = try Handed.make(&f, &p, @intCast(300 + 50 * i)); // every one parked in the same turn, lanes all busy
++        try park.hand(r, i + 1, h.*.handoff());
++    }
++    defer for (handed) |h| gpa.destroy(h);
++    // the last one returns as soon as a lane frees: it waits, its record not written yet, and nothing fails
++    try testing.expectError(error.Pending, park.read(r, 20));
++    for (handed, 1..) |h, serial| {
++        try testing.expectEqual(park.Phase.ready, settle(r, serial));
++        const back = try park.read(r, serial);
++        defer f.snapshots().vtable.drop(&f, back);
++        try expectImage(&f, back, h.entry.at);
++        park.drop(r, serial);
++    }
++    for (handed) |h| try testing.expectEqual(@as(usize, 1), h.released);
++    try testing.expectEqual(@as(usize, 0), r.parks.count());
++    try testing.expectEqual(@as(usize, 0), files(r.dir, ".st"));
++}
+diff --git a/zig/src/core/rows_prefetch.zig b/zig/src/core/rows_prefetch.zig
+index d8289c521..a0766738c 100644
+--- a/zig/src/core/rows_prefetch.zig
++++ b/zig/src/core/rows_prefetch.zig
+@@ -182,8 +182,12 @@ pub const Prefetch = struct {
+ 
+     /// Disk state `i` read ahead (engine thread), or joined if one reads it already; null past the bounds or off.
+     pub fn start(f: *Prefetch, r: *const Rows, i: usize) ?Name {
++        return f.startOf(r, &r.states.items[i]);
++    }
++
++    /// State `s` (one of the store's, or a park record) read ahead, as `start`.
++    pub fn startOf(f: *Prefetch, r: *const Rows, s: *const rows_store.State) ?Name {
+         if (!f.on()) return null;
+-        const s = &r.states.items[i];
+         f.lock();
+         defer f.unlock();
+         if (f.stopping) return null;
+diff --git a/zig/src/core/rows_read.zig b/zig/src/core/rows_read.zig
+index 2e048c7b9..8a889b496 100644
+--- a/zig/src/core/rows_read.zig
++++ b/zig/src/core/rows_read.zig
+@@ -14,8 +14,15 @@ const Name = chain.Name;
+ 
+ /// Disk state `i` read into a new kept state of its family; a file that fails a check goes, with every state naming it.
+ pub fn read(r: *Rows, i: usize) !pc.Saved {
++    const saved = try readState(r, &r.states.items[i]);
++    r.touch(i);
++    return saved;
++}
++
++/// State `st` (one of the store's, or a park record) read into a new kept state of its family.
++pub fn readState(r: *Rows, st: *const rows_store.State) !pc.Saved {
+     const f = r.family.vtable;
+-    const s = r.states.items[i];
++    const s = st.*;
+     const t0 = write.nowNs();
+     var plan = try prefetch.Plan.of(r, r.gpa, &s);
+     defer plan.deinit(r.gpa);
+@@ -32,7 +39,6 @@ pub fn read(r: *Rows, i: usize) !pc.Saved {
+     noteReadLatency(r, ns);
+     r.counts.read += bytes;
+     r.counts.reads += 1;
+-    r.touch(i);
+     if (!@import("builtin").is_test) std.log.info("imprint: read {d} tokens from disk ({d} MiB in {d:.0} ms{s})", .{ s.at, bytes >> 20, @as(f64, @floatFromInt(ns)) / 1e6, if (ahead != null) ", read ahead" else "" });
+     return saved;
+ }
+diff --git a/zig/src/core/rows_store.zig b/zig/src/core/rows_store.zig
+index 2e9146771..b08c5acc5 100644
+--- a/zig/src/core/rows_store.zig
++++ b/zig/src/core/rows_store.zig
+@@ -10,6 +10,8 @@ pub const write = @import("rows_write.zig");
+ pub const read = @import("rows_read.zig");
+ pub const seal = @import("rows_seal.zig");
+ pub const behind = @import("rows_behind.zig");
++pub const park = @import("rows_park.zig");
++pub const prefetch = @import("rows_prefetch.zig");
+ const dirs = @import("lanes").learned_dirs;
+ const Admission = @import("lanes").learned_disk.Admission;
+ const Allocator = std.mem.Allocator;
+@@ -75,6 +77,7 @@ pub const Options = struct {
+     min_tokens: u32 = 0, // states shorter than this stay in RAM only (TENSORFOLD_ROWS_MIN_TOKENS when 0)
+     key: ?seal.Key = null, // files sealed under this key (TENSORFOLD_ROWS_KEY_FILE's when null; neither: plain)
+     compress: bool = false, // payloads packed before sealing (TENSORFOLD_ROWS_COMPRESS=1 sets it too)
++    park_daily: ?u64 = null, // park records' bytes a day (TENSORFOLD_PREEMPT_DAILY_GIB's when null)
+ };
+ 
+ /// TENSORFOLD_ROWS_MIN_TOKENS: the shortest state worth disk writes; unset or malformed is 0 (every state).
+@@ -141,6 +144,8 @@ pub const Rows = struct {
+     behind: ?*behind.Behind = null, // TENSORFOLD_ROWS_ASYNC=1: evicted states written behind (rows_behind.zig)
+     compress: bool = false, // TENSORFOLD_ROWS_COMPRESS=1: every payload written packed (rows_pack.zig), then sealed
+     rule: ?*const @import("prompt_returning.zig").Rule = null, // the copy store's TENSORFOLD_ROWS_RETURNING rule
++    parks: std.AutoHashMapUnmanaged(u64, park.Record) = .empty, // parked streams' records (rows_park.zig), by serial
++    park_daily: u64 = 0, // park records' bytes a day, apart from `daily`
+ 
+     /// The store under `o.root` for `o.identity` (made 0700 when missing); its files are read, unreferenced blocks go.
+     pub fn open(gpa: Allocator, family: pc.Snapshots, o: Options) !*Rows {
+@@ -175,12 +180,13 @@ pub const Rows = struct {
+         const root = try gpa.dupe(u8, o.root);
+         errdefer gpa.free(root);
+         const dir = try std.fmt.allocPrintSentinel(gpa, "{s}/{x:0>16}", .{ o.root, id }, 0);
+-        r.* = .{ .gpa = gpa, .family = family, .img = img, .root = root, .dir = dir, .keying = .{ .identity = id, .block = block_tokens, .lookahead = o.lookahead, .planned = o.planned }, .grid = o.grid, .cap = o.cap, .daily = o.daily, .admission = .{ .floor = o.floor }, .spill = o.spill, .key = key };
++        r.* = .{ .gpa = gpa, .family = family, .img = img, .root = root, .dir = dir, .keying = .{ .identity = id, .block = block_tokens, .lookahead = o.lookahead, .planned = o.planned }, .grid = o.grid, .cap = o.cap, .daily = o.daily, .admission = .{ .floor = o.floor }, .spill = o.spill, .key = key, .park_daily = o.park_daily orelse park.dailyFromEnv() };
+         return r;
+     }
+ 
+     pub fn deinit(r: *Rows) void {
+         behind.close(r);
++        park.dropAll(r); // a record outlives no server: its stream ends with it
+         write.stop(r, write.nowNs());
+         if (r.fetch) |f| f.destroy();
+         if (r.job) |j| write.abort(r, j);
+@@ -196,7 +202,7 @@ pub const Rows = struct {
+         r.gpa.destroy(r);
+     }
+ 
+-    fn freeState(gpa: Allocator, s: *State) void {
++    pub fn freeState(gpa: Allocator, s: *State) void {
+         gpa.free(s.tokens);
+         gpa.free(s.spans);
+         gpa.free(s.starts);
+@@ -407,9 +413,14 @@ pub const Rows = struct {
+     const Day = struct { day: u64, bytes: u64 };
+ 
+     fn written(r: *const Rows) Day {
++        return r.day("written");
++    }
++
++    /// Today's bytes in the day file `name` under the root (a day file of another day counts none).
++    pub fn day(r: *const Rows, comptime name: []const u8) Day {
+         const today = dayNow();
+         var buf: [1100]u8 = undefined;
+-        const p = std.fmt.bufPrintSentinel(&buf, "{s}/written", .{r.root}, 0) catch return .{ .day = today, .bytes = std.math.maxInt(u64) };
++        const p = std.fmt.bufPrintSentinel(&buf, "{s}/" ++ name, .{r.root}, 0) catch return .{ .day = today, .bytes = std.math.maxInt(u64) };
+         const fd = platform.c.open(p, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(platform.c.mode_t, 0));
+         if (fd < 0) return .{ .day = today, .bytes = 0 };
+         defer _ = platform.c.close(fd);
+@@ -422,10 +433,15 @@ pub const Rows = struct {
+     pub fn spent(r: *Rows, bytes: u64) void {
+         r.counts.written += bytes;
+         r.turn += bytes;
+-        var d = r.written();
++        r.addDay("written", bytes);
++    }
++
++    /// `bytes` more today in the day file `name` under the root.
++    pub fn addDay(r: *const Rows, comptime name: []const u8, bytes: u64) void {
++        var d = r.day(name);
+         d.bytes +|= bytes;
+         var buf: [1100]u8 = undefined;
+-        const p = std.fmt.bufPrintSentinel(&buf, "{s}/written", .{r.root}, 0) catch return;
++        const p = std.fmt.bufPrintSentinel(&buf, "{s}/" ++ name, .{r.root}, 0) catch return;
+         const fd = platform.c.open(p, .{ .ACCMODE = .WRONLY, .CREAT = true, .NOFOLLOW = true }, @as(platform.c.mode_t, 0o600));
+         if (fd < 0) return;
+         defer _ = platform.c.close(fd);
+diff --git a/zig/src/core/rows_write_sync.zig b/zig/src/core/rows_write_sync.zig
+index 985be264d..909679311 100644
+--- a/zig/src/core/rows_write_sync.zig
++++ b/zig/src/core/rows_write_sync.zig
+@@ -7,6 +7,7 @@ const chain = @import("rows_chain.zig");
+ const file = @import("rows_file.zig");
+ const rows_store = @import("rows_store.zig");
+ const Rows = rows_store.Rows;
++const park = @import("rows_park.zig");
+ const Name = chain.Name;
+ const Span = @import("cache_modes.zig").Span;
+ 
+@@ -21,6 +22,7 @@ pub const Queued = struct {
+     entry: *pc.Entry,
+     starts: []u32,
+     waited: bool = false, // the jobs in flight once left it no room, so losing its entry counts as a skipped save
++    park: ?u64 = null, // a parked stream's record (rows_park.zig), by its serial: its own name, allowance and no cap
+ };
+ 
+ /// A kept state being written: the blocks the disk lacks, then its own file a piece at a time.
+@@ -39,6 +41,7 @@ pub const Job = struct {
+     reserved: bool = false,
+     blocks: u32 = 0, // blocks it wrote
+     began: i128 = 0,
++    park: ?u64 = null, // Queued.park
+ };
+ 
+ /// A newly kept entry joins the queue (the RAM store calls this on every new keep), with the request's chunk starts.
+@@ -150,12 +153,12 @@ pub fn prepare(r: *Rows, q: Queued) !?*Job {
+     const gpa = r.gpa;
+     errdefer gpa.free(q.starts);
+     const e = q.entry;
+-    const name = chain.state(r.keying, e.tokens, e.decode_spans, q.starts, e.at);
+-    if (r.find(name)) |i| {
++    const name = if (q.park) |serial| park.name(r, serial) else chain.state(r.keying, e.tokens, e.decode_spans, q.starts, e.at);
++    if (q.park == null) if (r.find(name)) |i| {
+         r.touch(i);
+         gpa.free(q.starts);
+         return null;
+-    }
++    };
+     if (r.img.whole) |whole| if (!whole(r.family.ptr, e.saved)) return error.NotWhole;
+     const parts = try r.parts(gpa, e.at);
+     errdefer gpa.free(parts);
+@@ -166,7 +169,7 @@ pub fn prepare(r: *Rows, q: Queued) !?*Job {
+     errdefer own.deinit(gpa);
+     try image.ownRanges(parts, e.at, r.keying.block, &own, gpa);
+     const j = try gpa.create(Job);
+-    j.* = .{ .entry = e, .starts = q.starts, .name = name, .parts = parts, .wants = &.{}, .own = &.{}, .began = nowNs() };
++    j.* = .{ .entry = e, .starts = q.starts, .name = name, .parts = parts, .wants = &.{}, .own = &.{}, .began = nowNs(), .park = q.park };
+     j.wants = wants.toOwnedSlice(gpa) catch |err| {
+         gpa.destroy(j);
+         return err;
+@@ -186,8 +189,12 @@ pub fn admit(r: *Rows, j: *Job) !void {
+         j.bytes += w.bytes;
+     };
+     j.bytes += image.total(j.own) + 4 * (3 + e.tokens.len + 2 * e.decode_spans.len + j.starts.len) + @sizeOf(file.Trailer);
+-    if (!r.budget(j.bytes)) return error.DailyBudgetSpent;
+-    if (!r.room(j.bytes)) return error.OverCap;
++    if (j.park != null) {
++        if (!park.allowed(r, j.bytes)) return error.ParkAllowanceSpent; // a record is never the cap's to evict either
++    } else {
++        if (!r.budget(j.bytes)) return error.DailyBudgetSpent;
++        if (!r.room(j.bytes)) return error.OverCap;
++    }
+     switch (r.admission.reserve(r.dir, j.bytes)) {
+         .ready => j.reserved = true,
+         else => return error.UnderFreeDiskFloor,
+diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
+index 94c0f9b71..8dea70d93 100644
+--- a/zig/src/families/flashnext/cuda_disk.zig
++++ b/zig/src/families/flashnext/cuda_disk.zig
+@@ -180,10 +180,11 @@ pub fn SharedKept(comptime F: type) type {
+             try copyPaged(c.engine.driver, c.stream, @ptrCast(@alignCast(w.saved)), pagesOf(c, w.pages), ranges, @constCast(in), false);
+         }
+ 
++        /// The pages a state of `at` rows is on: the store's states end at a page edge, a parked stream's anywhere (its
++        /// last page partly filled, those rows in the state's own file).
+         fn pageCount(c: *const F.Cuda, at: u32) !usize {
+             const tokens = c.kv.pool.?.layout.page_tokens;
+-            if (at % tokens != 0) return error.SnapshotSize; // the store keeps whole pages: a state at a page edge
+-            return at / tokens;
++            return (at + tokens - 1) / tokens;
+         }
+ 
+         /// A paged snapshot for `at` tokens and pool pages the disk tier holds for its rows, filled by `scatter`.
+@@ -257,7 +258,7 @@ pub const Pages = struct {
+ /// DeltaNet pieces and the tail in `st`'s buffer and each row on its page, a page's run of a part's rows a copy.
+ pub fn copyPaged(d: *const cuda.Driver, stream: cuda.Stream, st: *snap.Snap, p: Pages, ranges: []const rows.image.Range, host: []u8, out: bool) !void {
+     errdefer cuda.completion.drain(d, stream, "a failed kept-state copy did not drain");
+-    if (!st.paged or p.ids.len * p.tokens != st.at) return error.BadKeptRange;
++    if (!st.paged or p.ids.len != (st.at + p.tokens - 1) / p.tokens) return error.BadKeptRange; // a partial last page too
+     var list: [8 + 4 * (sh.attn + 1)]rows.image.Part = undefined;
+     var fba = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(&list));
+     var parts: std.ArrayList(rows.image.Part) = try .initCapacity(fba.allocator(), list.len);
+diff --git a/zig/src/families/flashnext/cuda_disk_share_test.zig b/zig/src/families/flashnext/cuda_disk_share_test.zig
+index 7b7ba8263..e395d95f9 100644
+--- a/zig/src/families/flashnext/cuda_disk_share_test.zig
++++ b/zig/src/families/flashnext/cuda_disk_share_test.zig
+@@ -73,6 +73,9 @@ const Fixture = struct {
+     const base = 0x4000_0000;
+ 
+     fn seq(f: *Fixture, d: *const cuda.Driver) prompt.Seq {
++        return f.seqAt(d, 256);
++    }
++    fn seqAt(f: *Fixture, d: *const cuda.Driver, fed: usize) prompt.Seq {
+         for (&f.conv, &f.states, 0..) |*cv, *st, i| {
+             cv.* = .{ .d = d, .ptr = 0x10000 + i * 0x100000, .len = 0, .borrowed = true };
+             st.* = .{ .d = d, .ptr = 0x2000_0000 + i * 0x400000, .len = 0, .borrowed = true };
+@@ -81,7 +84,7 @@ const Fixture = struct {
+         for (std.enums.values(pages.Part), 0..) |part, i| for (&f.kv[i], 0..) |*v, layer| {
+             v.* = .{ .d = d, .ptr = p.at(layer, part), .len = 0, .borrowed = true };
+         };
+-        return .{ .conv = &f.conv, .state = &f.states, .kc = &f.kv[0], .vc = &f.kv[1], .ikc = &f.kv[2], .pooled = &f.kv[3], .paged = p, .tail = .{ .d = d, .ptr = 0x9000_0000, .len = 0, .borrowed = true }, .history = .{ 5, 9 }, .fed = 256, .logits = &.{}, .cap = 300, .kv = f.format };
++        return .{ .conv = &f.conv, .state = &f.states, .kc = &f.kv[0], .vc = &f.kv[1], .ikc = &f.kv[2], .pooled = &f.kv[3], .paged = p, .tail = .{ .d = d, .ptr = 0x9000_0000, .len = 0, .borrowed = true }, .history = .{ 5, 9 }, .fed = fed, .logits = &.{}, .cap = 300, .kv = f.format };
+     }
+     fn paged(f: *Fixture, d: *const cuda.Driver) pages.Paged {
+         return .{ .base = base, .table = .{ .d = d, .ptr = 0x5000, .len = 0, .borrowed = true }, .ids = &f.ids, .tokens = 64, .own_ids = false, .kv = f.format };
+@@ -89,10 +92,14 @@ const Fixture = struct {
+ };
+ 
+ test "TF_KV_SHARE disk image: a paged state's every image byte is the byte a copy store's state at 256 holds" {
+-    for ([_]Kv{ .bf16, .fp8, .nvfp4 }) |kv| try sameImage(kv);
++    for ([_]Kv{ .bf16, .fp8, .nvfp4 }) |kv| try sameImage(kv, 256);
++}
++
++test "TENSORFOLD_PREEMPT_TURN disk image: a parked stream's state off a page edge (200 of 256 rows) reads its partial last page byte for byte" {
++    for ([_]Kv{ .bf16, .fp8, .nvfp4 }) |kv| try sameImage(kv, 200);
+ }
+ 
+-fn sameImage(kv: Kv) !void {
++fn sameImage(kv: Kv, at: usize) !void {
+     const a = t.allocator;
+     defer {
+         Record.copies.deinit(a);
+@@ -101,7 +108,7 @@ fn sameImage(kv: Kv) !void {
+     var d = Record.driver();
+     const stream: cuda.Stream = .{ .d = &d, .handle = null };
+     var f: Fixture = .{ .conv = undefined, .states = undefined, .kv = undefined, .format = kv };
+-    var seq = f.seq(&d);
++    var seq = f.seqAt(&d, at);
+     const full = try snap.save(a, &d, stream, &seq, null);
+     defer snap.drop(a, stream, full);
+     const copied = try a.dupe([3]u64, Record.copies.items); // the copy store's state: its buffer from the sequence
+@@ -114,7 +121,7 @@ fn sameImage(kv: Kv) !void {
+     // the image's ranges past the words: a conv window's start, the conv and state seam, every row part, the tail
+     var parts: std.ArrayList(rows.image.Part) = .empty;
+     defer parts.deinit(a);
+-    try disk.partsOfKv(kv, 256, null, &parts, a);
++    try disk.partsOfKv(kv, @intCast(at), null, &parts, a);
+     const conv = parts.items[1].bytes;
+     const rows_at = 32 + conv + parts.items[2].bytes;
+     var rows_len: u64 = 0;
+@@ -168,3 +175,35 @@ test "TF_KV_SHARE disk image: a state off its pages, or a range past its image,
+     const end = 32 + snap.bytesKv(256, .full, .bf16, null);
+     try t.expectError(error.BadKeptRange, disk.copyPaged(&d, stream, paged, whole, &.{.{ .off = end - 32, .len = 64 }}, &host, true));
+ }
++
++/// An engine as the disk image's whole check sees it: its attention format, and a head loaded or not.
++const Loaded = struct {
++    const Engine = struct { kv: Kv };
++    pub const Cuda = struct { engine: *const Engine, head: ?*const u8 };
++};
++
++test "TENSORFOLD_PREEMPT_TURN: a parked snapshot of an engine with the MTP head is whole (one without the head's label was refused: NotWhole)" {
++    const a = t.allocator;
++    defer {
++        Record.copies.deinit(a);
++        Record.copies = .empty;
++    }
++    var d = Record.driver();
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    var f: Fixture = .{ .conv = undefined, .states = undefined, .kv = undefined, .format = .fp8 };
++    var seq = f.seqAt(&d, 200);
++    const engine: Loaded.Engine = .{ .kv = .fp8 };
++    const head: u8 = 0;
++    const c: Loaded.Cuda = .{ .engine = &engine, .head = &head };
++    const V = disk.View(Loaded);
++    _, const head_kv = V.formats(&c);
++    try t.expect(head_kv != null);
++    const unlabelled = try snap.saveAs(a, &d, stream, &seq, null, true); // how a park took it: the tier refused it
++    defer snap.drop(a, stream, unlabelled);
++    try t.expect(!V.wholeSnap(&c, unlabelled));
++    const parked = try snap.saveParked(a, &d, stream, &seq, head_kv);
++    defer snap.drop(a, stream, parked);
++    try t.expect(V.wholeSnap(&c, parked));
++    try t.expectEqual(@as(usize, 200), parked.at);
++    try t.expectEqual(unlabelled.buf.len, parked.buf.len); // the same states and tail: a paged state holds no rows
++}
+diff --git a/zig/src/families/flashnext/cuda_images_test.zig b/zig/src/families/flashnext/cuda_images_test.zig
+index 1ed3dac2b..aa1804f8a 100644
+--- a/zig/src/families/flashnext/cuda_images_test.zig
++++ b/zig/src/families/flashnext/cuda_images_test.zig
+@@ -65,6 +65,8 @@ fn run(comptime Cuda: type, comptime open: anytype, comptime drop: anytype, draf
+     self.vision = &v;
+     self.lanes = .empty;
+     self.parts = .{};
++    self.kv = .{};
++    self.parked = .empty;
+     defer {
+         var it = self.lanes.valueIterator();
+         while (it.next()) |l| drop(&self, l);
+@@ -156,6 +158,8 @@ fn release(comptime Cuda: type, comptime open: anytype) !void {
+     self.vision = null;
+     self.lanes = .empty;
+     self.parts = .{};
++    self.kv = .{};
++    self.parked = .empty;
+     defer self.lanes.deinit(a);
+     var s = try lanes.Stream.init(a, .{ .id = "release", .prompt = &.{ 1, 2, 3 }, .max_new = 1 });
+     defer s.deinit(a);
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 5725038a7..32223ff85 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -79,7 +79,7 @@ pub fn Namespace(comptime Tri: type) type {
+         };
+         pub const warm_quiet: u64 = 150 * std.time.ns_per_ms; // warm turns: a reply's background pass waits for quiet
+         /// The MTP head cache's format for a drafting stream of `cap` positions (cuda_mtp_draft.zig headFormat).
+-        fn headKv(self: *const Cuda, cap: usize) @import("cuda_kv.zig").Kv {
++        pub fn headKv(self: *const Cuda, cap: usize) @import("cuda_kv.zig").Kv {
+             const window = @min(self.context + mtp.max_rows, prompt.max_tokens);
+             return mtp.headFormat(self.engine.kv, cap, window, self.head.?.ids.len, self.engine.chunk, self.engine.heads);
+         }
+@@ -158,7 +158,7 @@ pub fn Namespace(comptime Tri: type) type {
+         pub const explains_open = true;
+ 
+         /// A stream's caches; with the head, its cache, a window's buffers and the drafts it holds for the next round.
+-        const Lane = struct {
++        pub const Lane = struct {
+             seq: prompt.Seq,
+             draft: ?mtp.Draft = null,
+             chain: mtp.Chain = .{},
+@@ -176,8 +176,16 @@ pub fn Namespace(comptime Tri: type) type {
+             marks: []const u32 = &.{},
+             keeps: bool = false,
+             kept: u32 = 0,
++            /// TENSORFOLD_PREEMPT_TURN: the park record it came back from, kept until a later one is written (its
++            /// blocks then need no second write).
++            record: ?u64 = null,
+         };
+ 
++        /// A parked stream: its record, the one before it (dropped once this one is read back), and the head's
++        /// entries, which come back on its pages.
++        pub const Parked = struct { serial: u64, prev: ?u64, head_len: usize };
++        const parks = @import("cuda_lanes_park.zig").Park(@This());
++
+         const Parts = @import("cuda_lane_parts.zig").Parts;
+         const seq_parts = @import("cuda_seq_parts.zig");
+         const Ops = mtp.Ops(Tri);
+@@ -208,6 +216,8 @@ pub fn Namespace(comptime Tri: type) type {
+             /// --slide: the pocket's layout, from config.json at load.
+             lay: living.Layout = undefined,
+             kv: kvl.State = .{},
++            parked: std.AutoHashMapUnmanaged(*lanes.Stream, Parked) = .empty, // TENSORFOLD_PREEMPT_TURN
++            next_park: u64 = 1,
+ 
+             pub fn tri(self: *Cuda) Tri {
+                 return .{ .set = if (self.set) |*x| x else null, .own = &self.glue, .s = self.stream };
+@@ -255,6 +265,10 @@ pub fn Namespace(comptime Tri: type) type {
+                     .score_step = @import("cuda_score.zig").Hook(Cuda, Tri).stepCall,
+                     .score_drop = @import("cuda_score.zig").Hook(Cuda, Tri).dropCall,
+                     .first_masked = firstMaskedFn,
++                    .park = parks.park,
++                    .unpark = parks.unpark,
++                    .park_busy = parks.busy,
++                    .park_problem = parks.problem,
+                 };
+                 const ranked_table = comptime @import("cuda_score.zig").withoutScore(scoring_table);
+                 return .{ .ptr = self, .warm_images = false, .proposal_head = if (self.head) |h| &h.service else null, .first_before_draft = mtp.firstEarly(), .vtable = if (self.ranks == null) &scoring_table else &ranked_table };
+@@ -442,6 +456,7 @@ pub fn Namespace(comptime Tri: type) type {
+             var it = own.lanes.valueIterator();
+             while (it.next()) |l| dropLane(own, l);
+             own.lanes.deinit(own.gpa);
++            own.parked.deinit(own.gpa); // their records went with the store's disk tier
+             own.parts.deinit(own.gpa);
+             own.engine.round_graph.clear();
+             own.logits.free();
+@@ -456,7 +471,7 @@ pub fn Namespace(comptime Tri: type) type {
+             own.gpa.destroy(own);
+         }
+ 
+-        fn dropLane(self: *Cuda, l: *Lane) void {
++        pub fn dropLane(self: *Cuda, l: *Lane) void {
+             cuda.completion.drain(self.engine.driver, self.stream, "flashnext: a failed or closed lane did not drain");
+             snaps.dropPrepared(self, l);
+             self.gpa.free(l.marks);
+@@ -636,6 +651,7 @@ pub fn Namespace(comptime Tri: type) type {
+ 
+         fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
+             const self = of(ptr);
++            parks.released(self, s); // its park records go with it
+             if (self.lanes.fetchRemove(s)) |kv| {
+                 var l = kv.value;
+                 // its rounds drain first, or the process ends: a failed wait never frees what the GPU may still use
+diff --git a/zig/src/families/flashnext/cuda_lanes_admission_test.zig b/zig/src/families/flashnext/cuda_lanes_admission_test.zig
+index bfc018356..9955fb442 100644
+--- a/zig/src/families/flashnext/cuda_lanes_admission_test.zig
++++ b/zig/src/families/flashnext/cuda_lanes_admission_test.zig
+@@ -41,6 +41,7 @@ fn Rig(comptime Cuda: type, comptime drop: anytype) type {
+             r.self.lanes = .empty;
+             r.self.parts = .{};
+             r.self.kv = .{};
++            r.self.parked = .empty;
+         }
+ 
+         fn deinit(r: *@This()) void {
+diff --git a/zig/src/families/flashnext/cuda_lanes_park.zig b/zig/src/families/flashnext/cuda_lanes_park.zig
+new file mode 100644
+index 000000000..f6b3758d3
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_lanes_park.zig
+@@ -0,0 +1,145 @@
++//! TENSORFOLD_PREEMPT_TURN on Flash Next: a decoding stream's lane parked on the disk tier and opened again.
++//!
++//! Park, between rounds: the pending DeltaNet rows go into the states, the run's states are copied into a paged
++//! snapshot on the device (the rows stay on the lane's pages), and the shared store's park record takes the snapshot
++//! and holds the pages the stream's rows are on until the write-behind has copied them out. The lane and its run
++//! close at once, after the stream drains.
++//! Return: the record is read back (ahead, on the I/O thread, while the stream waits) into pages it holds, a lane
++//! opens with its run, adopts those pages and takes the rest of its promise, the snapshot is restored into the run,
++//! and the head's entries are set back. The head's own rows were on the pages and came back with them.
++const std = @import("std");
++const lanes = @import("lanes");
++const prompt = @import("cuda_prompt.zig");
++const mtp = @import("cuda_mtp.zig");
++const snap = @import("cuda_snap.zig");
++const kv_prompts = @import("core").kv_prompts;
++
++pub fn Park(comptime N: type) type {
++    return struct {
++        const Cuda = N.Cuda;
++
++        fn of(ptr: *anyopaque) *Cuda {
++            return @ptrCast(@alignCast(ptr));
++        }
++
++        fn store(self: *Cuda) !kv_prompts.Prompts {
++            const pr = self.kv.prompts orelse return error.ParkNeedsSharedPages; // TF_KV_SHARE with the disk tier
++            if (pr.vtable.park == null) return error.ParkNeedsSharedPages;
++            return pr;
++        }
++
++        /// The stream's caches to the disk tier and its lane closed; an error leaves the lane as it was, and
++        /// error.Pending asks again after another round (a window still open, a late row not landed).
++        pub fn park(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
++            const self = of(ptr);
++            const pr = try store(self);
++            const l = try self.lane(s);
++            // ponytail: no ranks, images or own-cache lanes; each needs its own record layout first
++            if (self.ranks != null or l.from != .pool or l.seq.media != null) return error.CannotPark;
++            if (l.filled != null) return error.Pending; // its prompt is still going in
++            if (l.draft) |*d| if (d.open) return error.Pending;
++            const at = l.seq.fed;
++            if (at != s.cache_len or s.context.items.len != at + 1) return error.PositionMismatch;
++            const pool = self.kv.pool.?;
++            const n = (at + pool.layout.page_tokens - 1) / pool.layout.page_tokens;
++            const ids = l.seq.paged.?.ids;
++            if (ids.len < n) return error.PositionMismatch;
++            try self.parked.ensureUnusedCapacity(self.gpa, 1);
++            var head_len: usize = 0;
++            if (l.draft) |*d| {
++                try self.ops().flushLate(&l.seq, d); // pending DeltaNet rows into the states: the snapshot holds them
++                head_len = @min(d.len - d.drafted, at); // its chain's entries are drafts, which a park drops
++            }
++            // the head's rows stay on the pages beside the model's; the snapshot takes the run's states alone, labelled
++            // with the head's format as the disk tier's own states are (or the tier refuses it as not whole)
++            _, const head_kv = @import("cuda_disk.zig").View(N).formats(self);
++            const saved = try snap.saveParked(self.gpa, self.engine.driver, self.stream, &l.seq, head_kv);
++            const serial = self.next_park;
++            self.next_park += 1;
++            const decoded = [_][2]u32{.{ @intCast(s.prompt_len), @intCast(at) }};
++            try pr.vtable.park.?(pr.ctx, .{ .serial = serial, .tokens = s.context.items[0 .. at + 1], .spans = if (at > s.prompt_len) &decoded else &.{}, .at = @intCast(at), .saved = saved, .pages = ids[0..n] });
++            const prev = l.record;
++            var gone = self.lanes.fetchRemove(s).?.value;
++            N.dropLane(self, &gone); // drained, its run and lease back; the record holds the pages until copied out
++            self.parked.putAssumeCapacity(s, .{ .serial = serial, .prev = prev, .head_len = head_len });
++        }
++
++        /// The parked stream in a lane again, its caches as they left; error.Pending: its record is not read yet,
++        /// error.LaneMemory: no lane, run or pages now. Either leaves it parked.
++        pub fn unpark(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
++            const self = of(ptr);
++            const pr = try store(self);
++            const p = self.parked.get(s) orelse return error.UnknownStream;
++            const state = try pr.vtable.unpark.?(pr.ctx, p.serial);
++            const pool = self.kv.pool.?;
++            var adopt = state.pages;
++            defer pool.pool.gpa.free(state.pages);
++            errdefer for (adopt) |id| pool.pool.release(id);
++            const kept: *snap.Snap = @ptrCast(@alignCast(state.saved));
++            defer snap.drop(self.gpa, self.stream, kept);
++            const drafting = self.head != null and s.drafts;
++            const cap = @min(s.prompt_len + s.max_new + (if (drafting) mtp.bufferRows() else 0), prompt.max_tokens);
++            if (kept.at != s.cache_len or kept.at > cap) return error.KeptStateMismatch;
++            const gop = try self.lanes.getOrPut(self.gpa, s);
++            if (gop.found_existing) return error.StreamNotParked;
++            gop.value_ptr.* = .{ .seq = pool.openRun(cap) catch |err| {
++                self.lanes.removeByPtr(gop.key_ptr);
++                return err;
++            }, .from = .pool, .filled = null };
++            self.kv.opened(.pool);
++            const l = gop.value_ptr;
++            l.seq.untaught = s.untaught;
++            l.seq.identity = s.identity;
++            errdefer {
++                N.dropLane(self, l);
++                self.lanes.removeByPtr(gop.key_ptr);
++            }
++            if (drafting) {
++                l.draft = try pool.draft(&l.seq, cap);
++                l.draft.?.label = s.id;
++            }
++            const taken = adopt;
++            adopt = &.{}; // cover holds them now, and gives them back itself on a failure
++            try pool.cover(&l.seq, cap, taken);
++            try snap.restore(self.stream, &l.seq, null, kept);
++            if (l.draft) |*d| {
++                d.reset();
++                d.len = p.head_len;
++            }
++            if (p.prev) |old| pr.vtable.drop_park.?(pr.ctx, old);
++            l.record = p.serial;
++            _ = self.parked.remove(s);
++        }
++
++        /// Why a park cannot work in this load, in words; null: it can.
++        pub fn problem(ptr: *anyopaque) ?[]const u8 {
++            const self = of(ptr);
++            if (self.ranks != null) return "two ranks: a parked lane's record holds one rank's caches only";
++            const pr = store(self) catch return "TF_KV_SHARE is off: a park writes the shared prompt store's record";
++            return if (pr.vtable.park_problem) |f| f(pr.ctx) else null;
++        }
++
++        /// Whether a park's pages are still held while it is copied out.
++        pub fn busy(ptr: *anyopaque) bool {
++            const pr = store(of(ptr)) catch return false;
++            return if (pr.vtable.parking) |f| f(pr.ctx) else false;
++        }
++
++        /// The stream ended: the records it parked into, or came back from, go.
++        pub fn released(self: *Cuda, s: *lanes.Stream) void {
++            const parked = self.parked.fetchRemove(s);
++            const lane = self.lanes.getPtr(s);
++            const record = if (lane) |l| l.record else null;
++            if (parked == null and record == null) return;
++            const pr = store(self) catch return;
++            if (parked) |kv| {
++                pr.vtable.drop_park.?(pr.ctx, kv.value.serial);
++                if (kv.value.prev) |old| pr.vtable.drop_park.?(pr.ctx, old);
++            }
++            if (record) |old| {
++                pr.vtable.drop_park.?(pr.ctx, old);
++                lane.?.record = null;
++            }
++        }
++    };
++}
+diff --git a/zig/src/families/flashnext/cuda_lanes_restore_test.zig b/zig/src/families/flashnext/cuda_lanes_restore_test.zig
+index f194f0b7a..1654cda19 100644
+--- a/zig/src/families/flashnext/cuda_lanes_restore_test.zig
++++ b/zig/src/families/flashnext/cuda_lanes_restore_test.zig
+@@ -92,6 +92,8 @@ pub fn run(comptime Cuda: type, comptime open: anytype, comptime restore: anytyp
+     self.head = if (drafting) &head else null;
+     self.lanes = .empty;
+     self.parts = .{};
++    self.kv = .{};
++    self.parked = .empty;
+     defer self.lanes.deinit(a);
+     var kept: snap.Snap = .{ .rank_id = 99, .buf = undefined, .at = 2, .history = .{ 8, 9 }, .head = with_head };
+     kept.buf.ptr = 0x100;
+diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
+index d380db8ea..74c574d00 100644
+--- a/zig/src/families/flashnext/cuda_launch.zig
++++ b/zig/src/families/flashnext/cuda_launch.zig
+@@ -40,6 +40,9 @@ pub const pages = @import("cuda_pages.zig");
+ /// The attention caches' formats (--kv-cache), a state's bytes in each, and a stream's at the window
+ pub const kv_format = @import("cuda_kv.zig");
+ pub const snap = @import("cuda_snap.zig");
++/// The pool's lanes and a kept state's disk image, for flashnext-park-gpu
++pub const kv_lanes = @import("cuda_kv_lanes.zig");
++pub const disk = @import("cuda_disk.zig");
+ pub const lanes_load = @import("cuda_lanes_load.zig");
+ /// The row-by-row reference path, for flashnext-prompt
+ pub const row_path = @import("cuda_rows.zig");
+diff --git a/zig/src/families/flashnext/cuda_park_main.zig b/zig/src/families/flashnext/cuda_park_main.zig
+new file mode 100644
+index 000000000..97ff7ef19
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_park_main.zig
+@@ -0,0 +1,123 @@
++//! flashnext-park-gpu: a pool lane parked and returned on the device (TENSORFOLD_PREEMPT_TURN), no model needed. The
++//! pool carries the MTP head's rows on its pages, as a serving load with the head does, and the parked snapshot is
++//! labelled with the head's format, as the disk tier's whole check wants.
++//! Lane A's pages and run hold a pattern at 600 rows (its last page partial). Its paged snapshot and disk image are
++//! taken as a park takes them, the lane closes and the whole arena is overwritten. The image then goes into new pages
++//! and a new lane B as a return puts it, and B's image must equal A's byte for byte.
++const std = @import("std");
++const cuda = @import("cuda");
++const fx = @import("flashnext");
++const kp = @import("core").kv_prompts;
++
++const at = 600;
++const cap = 1024;
++const page_tokens = 256;
++
++fn pattern(out: []u8, seed: u64) void {
++    var x = seed *% 0x9e3779b97f4a7c15 +% 1;
++    for (out) |*b| {
++        x ^= x << 13;
++        x ^= x >> 7;
++        x ^= x << 17;
++        b.* = @truncate(x);
++    }
++}
++
++fn fillBuf(gpa: std.mem.Allocator, b: cuda.DeviceBuffer, seed: u64) !void {
++    const host = try gpa.alloc(u8, b.len);
++    defer gpa.free(host);
++    pattern(host, seed);
++    try b.upload(0, host);
++}
++
++fn image(gpa: std.mem.Allocator, d: *const cuda.Driver, stream: cuda.Stream, st: *fx.snap.Snap, base: u64, ids: []u32) ![]u8 {
++    var parts: std.ArrayList(@import("engine_api").prompt_cache.rows.image.Part) = .empty;
++    defer parts.deinit(gpa);
++    try fx.disk.partsOfKv(.bf16, at, .bf16, &parts, gpa);
++    var total: u64 = 0;
++    for (parts.items) |p| total += p.bytes;
++    const host = try gpa.alloc(u8, @intCast(total));
++    errdefer gpa.free(host);
++    try fx.disk.copyPaged(d, stream, st, .{ .base = base, .tokens = page_tokens, .ids = ids, .kv = .bf16, .head_kv = .bf16 }, &.{.{ .off = 0, .len = total }}, host, true);
++    return host;
++}
++
++pub fn main(init: std.process.Init) !u8 {
++    const gpa = init.gpa;
++    var driver = try cuda.Driver.open();
++    defer driver.close();
++    var ctx = try cuda.Context.init(&driver, 0);
++    defer ctx.deinit();
++    var stream = try cuda.Stream.init(&driver, true);
++    defer stream.deinit();
++    var e: fx.prompt.Engine = undefined;
++    e.gpa = gpa;
++    e.driver = &driver;
++    e.stream = &stream;
++    e.eos = 0;
++    e.kv = .bf16;
++    e.heads = .full;
++    e.round_graph = .{};
++    const head: fx.kv_lanes.Head = .{ .draft_n = 32768, .rows = 1536, .kv = .bf16 };
++    const l = fx.kv_lanes.layout(.bf16, cap, page_tokens, head, 0);
++    const p = try fx.kv_lanes.Pool.init(gpa, &e, l, cap, head, 2, 2 * (l.runPages() + l.pages(cap + fx.kv_lanes.windowRows())) + 8);
++    defer p.deinit();
++    const n = l.pages(at);
++
++    // lane A: every page and state buffer a pattern, its stream standing at 600 rows
++    var a = try p.open(cap);
++    for (a.paged.?.ids, 0..) |id, k| {
++        const pb = l.pageBytes();
++        const page: cuda.DeviceBuffer = .{ .d = &driver, .ptr = p.arena.buf.ptr + @as(u64, id) * pb, .len = @intCast(pb), .borrowed = true };
++        try fillBuf(gpa, page, 1000 + k);
++    }
++    for (a.conv, 0..) |b, k| try fillBuf(gpa, b, 2000 + k);
++    for (a.state, 0..) |b, k| try fillBuf(gpa, b, 3000 + k);
++    try fillBuf(gpa, a.tail, 4000);
++    a.fed = at;
++    a.history = .{ 11, 22 };
++    const snap_a = try fx.snap.saveParked(gpa, &driver, stream, &a, .bf16);
++    if (!snap_a.head or snap_a.head_kv != .bf16 or !snap_a.paged) {
++        std.debug.print("flashnext-park-gpu: FAIL: the parked snapshot is not labelled with the head's format\n", .{});
++        return 1;
++    }
++    const ids_a = try gpa.dupe(u32, a.paged.?.ids[0..n]);
++    defer gpa.free(ids_a);
++    const before = try image(gpa, &driver, stream, snap_a, p.arena.buf.ptr, ids_a);
++    defer gpa.free(before);
++    fx.snap.drop(gpa, stream, snap_a);
++    _ = p.close(&a);
++    try p.arena.buf.fill8(0xee, stream.handle); // every page and run reused by someone else meanwhile
++    try stream.synchronize();
++
++    // the return: new pages hold the image, a lane adopts them for its full promise, its states restored
++    const ids = try kp.holdBlob(p.pool.gpa, &p.pool, n);
++    const snap_b = try fx.snap.prepare(gpa, &driver, at, .{ 0, 0 }, .full, .bf16, .bf16, true);
++    try fx.disk.copyPaged(&driver, stream, snap_b, .{ .base = p.arena.buf.ptr, .tokens = page_tokens, .ids = ids, .kv = .bf16, .head_kv = .bf16 }, &.{.{ .off = 0, .len = before.len }}, before, false);
++    var b = try p.openRun(cap);
++    try p.cover(&b, cap, ids);
++    p.pool.gpa.free(ids);
++    try fx.snap.restore(stream, &b, null, snap_b);
++    fx.snap.drop(gpa, stream, snap_b);
++    if (b.fed != at or b.history[0] != 11 or b.history[1] != 22) {
++        std.debug.print("flashnext-park-gpu: FAIL: the returned lane stands at {d}, history {d} {d}\n", .{ b.fed, b.history[0], b.history[1] });
++        return 1;
++    }
++    const snap_c = try fx.snap.saveParked(gpa, &driver, stream, &b, .bf16);
++    const after = try image(gpa, &driver, stream, snap_c, p.arena.buf.ptr, b.paged.?.ids[0..n]);
++    defer gpa.free(after);
++    fx.snap.drop(gpa, stream, snap_c);
++    _ = p.close(&b);
++    var ee: usize = 0;
++    for (before[32..]) |x| ee += @intFromBool(x == 0xee);
++    if (std.mem.indexOfDiff(u8, before, after)) |i| {
++        std.debug.print("flashnext-park-gpu: FAIL: the returned image differs at byte {d} of {d}\n", .{ i, before.len });
++        return 1;
++    }
++    if (ee * 4 > before.len) {
++        std.debug.print("flashnext-park-gpu: FAIL: the parked image is mostly the overwrite's bytes\n", .{});
++        return 1;
++    }
++    std.debug.print("flashnext-park-gpu: OK: {d} rows with the head's ({d} pages, the last partial) and {d} MiB of states parked and returned, {d} bytes identical\n", .{ at, n, (before.len - at * (l.token_bytes)) >> 20, before.len });
++    return 0;
++}
+diff --git a/zig/src/families/flashnext/cuda_snap.zig b/zig/src/families/flashnext/cuda_snap.zig
+index 600f4372a..7d86086a6 100644
+--- a/zig/src/families/flashnext/cuda_snap.zig
++++ b/zig/src/families/flashnext/cuda_snap.zig
+@@ -194,6 +194,21 @@ pub fn saveAs(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.S
+     return snap;
+ }
+ 
++/// TENSORFOLD_PREEMPT_TURN: a decoding stream's paged snapshot (its states and tail; every attention row, the head's
++/// among them, stays on its pages), labelled with the head's format `head_kv` as the engine's kept states are, so the
++/// disk tier takes it as whole. The head's chain may hold drafts: they are not part of it.
++pub fn saveParked(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Stream, seq: *prompt.Seq, head_kv: ?Kv) !*Snap {
++    const snap = try prepare(gpa, driver, seq.fed, seq.history, seq.heads, seq.kv, head_kv, true);
++    errdefer {
++        cuda.completion.drain(driver, stream, "a failed parked snapshot did not drain");
++        snap.buf.free();
++        gpa.destroy(snap);
++    }
++    try move(stream, seq, null, snap.buf.ptr, snap.rows(), .save); // no rows in a paged state: the head's parts are empty
++    try stream.synchronize();
++    return snap;
++}
++
+ /// A kept state for position `at` that a pass running past it fills (Hooks.marks); `finish` adds the attention rows.
+ pub fn prepare(gpa: std.mem.Allocator, driver: *const cuda.Driver, at: usize, history: [2]i64, heads: Heads, kv: Kv, head_kv: ?Kv, paged: bool) !*Snap {
+     const snap = try gpa.create(Snap);
+diff --git a/zig/src/native/cuda_bound.zig b/zig/src/native/cuda_bound.zig
+index 8192a5212..ace839cd0 100644
+--- a/zig/src/native/cuda_bound.zig
++++ b/zig/src/native/cuda_bound.zig
+@@ -159,6 +159,31 @@ pub fn vtable(comptime H: type, v: be.Backend.VTable) be.Backend.VTable {
+                 x.inner.vtable.release(x.inner.ptr, s);
+             }
+         }.f,
++        // TENSORFOLD_PREEMPT_TURN: left out, the lane host saw a backend that cannot park and took no turns
++        .park = if (v.park != null) struct {
++            fn f(p: *anyopaque, s: *lanes.Stream) anyerror!void {
++                const x = H.bind(p);
++                return x.inner.vtable.park.?(x.inner.ptr, s);
++            }
++        }.f else null,
++        .unpark = if (v.unpark != null) struct {
++            fn f(p: *anyopaque, s: *lanes.Stream) anyerror!void {
++                const x = H.bind(p);
++                return x.inner.vtable.unpark.?(x.inner.ptr, s);
++            }
++        }.f else null,
++        .park_busy = if (v.park_busy != null) struct {
++            fn f(p: *anyopaque) bool {
++                const x = H.bind(p);
++                return x.inner.vtable.park_busy.?(x.inner.ptr);
++            }
++        }.f else null,
++        .park_problem = if (v.park_problem != null) struct {
++            fn f(p: *anyopaque) ?[]const u8 {
++                const x = H.bind(p);
++                return x.inner.vtable.park_problem.?(x.inner.ptr);
++            }
++        }.f else null,
+     };
+ }
+ 
+@@ -179,7 +204,7 @@ test "every entry the family's backend gives is forwarded, and none it leaves ou
+     readout.readout_finish = struct {
+         fn f(_: *anyopaque, _: *lanes.Stream, _: []u16) anyerror!void {}
+     }.f;
+-    for ([_]be.Backend{ fake.backend(), fake.stepped(), fake.batchedSteps(), .{ .ptr = &fake, .vtable = &interrupted }, .{ .ptr = &fake, .vtable = &readout } }) |b| {
++    for ([_]be.Backend{ fake.backend(), fake.stepped(), fake.batchedSteps(), fake.parking(), .{ .ptr = &fake, .vtable = &interrupted }, .{ .ptr = &fake, .vtable = &readout } }) |b| {
+         const w = vtable(H, b.vtable.*);
+         const info = @typeInfo(be.Backend.VTable).@"struct";
+         inline for (info.field_names, info.field_types) |name, T| {
+diff --git a/zig/src/native/cuda_prompt_pages.zig b/zig/src/native/cuda_prompt_pages.zig
+index e38ecfbef..3559684f9 100644
+--- a/zig/src/native/cuda_prompt_pages.zig
++++ b/zig/src/native/cuda_prompt_pages.zig
+@@ -144,6 +144,7 @@ pub const Adapter = struct {
+             x.store.tree.family.vtable.drop(x.store.tree.family.ptr, b.state.saved);
+             x.gpa.free(b.state.pages);
+             x.gpa.free(b.entry.tokens);
++            x.gpa.free(b.entry.decode_spans);
+             x.gpa.destroy(b);
+         }
+     };
+@@ -216,6 +217,71 @@ pub const Adapter = struct {
+         return out;
+     }
+ 
++    /// TENSORFOLD_PREEMPT_TURN: a parked stream's state written behind as a park record; it needs the disk tier with
++    /// its writer thread (--spill-gib or --learn-conversations, and TENSORFOLD_ROWS_ASYNC=1).
++    fn park(ctx: *anyopaque, p: hooks.Prompts.Park) anyerror!void {
++        const x = of(ctx);
++        const drop = x.store.tree.family.vtable.drop;
++        const r = x.disk orelse {
++            drop(x.store.tree.family.ptr, p.saved);
++            return error.NoDiskTier;
++        };
++        if (r.behind == null) {
++            drop(x.store.tree.family.ptr, p.saved);
++            return error.RowsSync;
++        }
++        // a state the tier would refuse to write (NotWhole) is refused here, while the stream still holds its lane: it
++        // keeps running instead of parking into a record that never comes
++        if (r.img.whole) |whole| {
++            var state: hooks.PagedState = .{ .saved = p.saved, .pages = @constCast(p.pages) };
++            if (!whole(r.family.ptr, &state)) {
++                drop(x.store.tree.family.ptr, p.saved);
++                return error.NotWhole;
++            }
++        }
++        const b = Held.make(x, p.tokens, p.at, p.saved, p.pages) orelse {
++            drop(x.store.tree.family.ptr, p.saved);
++            return error.OutOfMemory;
++        };
++        b.entry.decode_spans = x.gpa.dupe([2]u32, p.spans) catch |err| {
++            Held.release(x, &b.entry);
++            return err;
++        };
++        // its pages count as coming back once copied out, as an evicted state's do (the writer's one count of them)
++        rows.park.hand(r, p.serial, .{ .entry = &b.entry, .release = .{ .ctx = x, .call = Held.release }, .pages = b.state.pages }) catch |err| {
++            Held.release(x, &b.entry);
++            return err;
++        };
++    }
++
++    fn unpark(ctx: *anyopaque, serial: u64) anyerror!hooks.PagedState {
++        const x = of(ctx);
++        const r = x.disk orelse return error.NoDiskTier;
++        if (rows.park.reading(r, serial)) return error.Pending; // its read ahead is still going
++        if (rows.park.phase(r, serial) == .ready and rows.park.readAhead(r, serial)) return error.Pending; // asked now
++        const saved = rows.park.read(r, serial) catch |err| return if (err == error.NoCachePages) error.LaneMemory else err;
++        const w: *hooks.PagedState = @ptrCast(@alignCast(saved));
++        defer x.pool.gpa.destroy(w);
++        return w.*;
++    }
++
++    fn dropPark(ctx: *anyopaque, serial: u64) void {
++        const r = of(ctx).disk orelse return;
++        rows.park.drop(r, serial);
++    }
++
++    fn parkProblem(ctx: *anyopaque) ?[]const u8 {
++        const r = of(ctx).disk orelse return "no disk tier (--spill-gib or --learn-conversations)";
++        if (r.behind == null) return "the disk tier writes synchronously (set TENSORFOLD_ROWS_ASYNC=1)";
++        if (r.park_daily == 0) return "TENSORFOLD_PREEMPT_DAILY_GIB is 0";
++        return null;
++    }
++
++    fn parking(ctx: *anyopaque) bool {
++        const r = of(ctx).disk orelse return false;
++        return if (r.behind) |b| b.holds() else false;
++    }
++
+     fn report(ctx: *anyopaque, prompt: usize, from: u32, kept: u64) void {
+         of(ctx).store.report(prompt, from, kept);
+     }
+@@ -224,7 +290,7 @@ pub const Adapter = struct {
+         of(ctx).gpa.free(marks);
+     }
+ 
+-    const vtable: hooks.Prompts.VTable = .{ .begin = begin, .keep = keep, .report = report, .free = free };
++    const vtable: hooks.Prompts.VTable = .{ .begin = begin, .keep = keep, .report = report, .free = free, .park = park, .unpark = unpark, .drop_park = dropPark, .parking = parking, .park_problem = parkProblem };
+ };
+ 
+ const testing = std.testing;
+@@ -337,7 +403,7 @@ const Paged = struct {
+     restored: ?*State = null,
+ 
+     const row = 4;
+-    const State = struct { at: u32, own: [16]u8 };
++    const State = struct { at: u32, own: [16]u8, whole: bool = true };
+ 
+     fn of(p: *anyopaque) *Paged {
+         return @ptrCast(@alignCast(p));
+@@ -366,7 +432,13 @@ const Paged = struct {
+     pub const snap_lookahead: u32 = 0;
+ 
+     pub const share_disk = struct {
+-        const image: rows.Image = .{ .parts = parts, .gather = gather, .blank = blank, .scatter = scatter };
++        const image: rows.Image = .{ .parts = parts, .gather = gather, .blank = blank, .scatter = scatter, .whole = whole };
++
++        /// As a family's whole check: a state labelled other than the engine's kept ones is refused.
++        fn whole(_: *anyopaque, saved: pc.Saved) bool {
++            const w: *hooks.PagedState = @ptrCast(@alignCast(saved));
++            return @as(*State, @ptrCast(@alignCast(w.saved))).whole;
++        }
+         pub const vtable: pc.Snapshots.VTable = .{ .bytes = snap_bytes, .save = snap_save, .restore = snap_restore, .drop = drop, .rows = &image };
+ 
+         fn parts(_: *anyopaque, at: u32, out: *std.ArrayList(rows.image.Part), a: Allocator) anyerror!void {
+@@ -401,7 +473,7 @@ const Paged = struct {
+             st.* = .{ .at = at, .own = @splat(0) };
+             const w = try pool.gpa.create(hooks.PagedState);
+             errdefer pool.gpa.destroy(w);
+-            w.* = .{ .saved = st, .pages = try hooks.holdBlob(pool.gpa, pool, at / 256) };
++            w.* = .{ .saved = st, .pages = try hooks.holdBlob(pool.gpa, pool, (at + 255) / 256) };
+             return w;
+         }
+         fn drop(ptr: *anyopaque, saved: pc.Saved) void {
+@@ -513,3 +585,124 @@ test "TF_KV_SHARE's disk tier written behind: the eviction returns at once, its
+     x.close();
+     try testing.expect(f.pool.idle() and f.pool.available() == 8);
+ }
++
++test "TENSORFOLD_PREEMPT_TURN: a park record holds the stream's pages until copied out, then reads back into new pages byte for byte, its partial last page too" {
++    const a = testing.allocator;
++    var f: Paged = .{ .pool = try kv.Pool.init(a, 8, 256 * Paged.row) };
++    defer f.pool.deinit();
++    const x = (try Adapter.open(Paged, a, &f, 256, 4)).?;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
++    defer a.free(root);
++    const p = f.prompts.?;
++    try x.attachDisk(Paged, .{ .root = root, .identity = 7, .cap = 1 << 30, .floor = 0, .daily = 1 << 30, .spill = .evicted, .sync_writes = true }, 0);
++    const r = x.disk.?;
++    var tokens: [301]u32 = undefined;
++    for (&tokens, 0..) |*tk, i| tk.* = @intCast(2000 + i);
++    var lease: kv.Lease = .{};
++    try f.pool.promise(&lease, 2);
++    try f.pool.cover(&lease, 2, null);
++    for (lease.ids.items, 0..) |id, k| for (&f.mem[id], 0..) |*b, i| {
++        b.* = @truncate(i * 29 + k * 3 + 1);
++    };
++    const before = f.mem;
++    const ids = [2]u32{ lease.ids.items[0], lease.ids.items[1] };
++    // a state the tier would refuse to write is refused at once, while the stream still holds its lane: it keeps
++    // running (before, the park took it and the record failed later, so the request failed on its return)
++    try rows.behind.open(r);
++    const unwhole = try Paged.snap_save(&f, null, 300);
++    @as(*Paged.State, @ptrCast(@alignCast(unwhole))).whole = false;
++    try testing.expectError(error.NotWhole, p.vtable.park.?(p.ctx, .{ .serial = 8, .tokens = &tokens, .spans = &.{.{ 200, 300 }}, .at = 300, .saved = unwhole, .pages = lease.ids.items }));
++    try testing.expectEqual(@as(?rows.park.Phase, null), rows.park.phase(r, 8));
++    try testing.expectEqual(@as(u32, 1), f.pool.holders(lease.ids.items[0])); // nothing held for it
++    rows.behind.close(r);
++    // without the writer thread a park is refused, its snapshot dropped, nothing held
++    try testing.expectError(error.RowsSync, p.vtable.park.?(p.ctx, .{ .serial = 9, .tokens = &tokens, .spans = &.{.{ 200, 300 }}, .at = 300, .saved = try Paged.snap_save(&f, null, 300), .pages = lease.ids.items }));
++    try rows.behind.open(r); // TENSORFOLD_ROWS_ASYNC=1
++    const saved = try Paged.snap_save(&f, null, 300);
++    const want = @as(*Paged.State, @ptrCast(@alignCast(saved))).own;
++    try p.vtable.park.?(p.ctx, .{ .serial = 1, .tokens = &tokens, .spans = &.{.{ 200, 300 }}, .at = 300, .saved = saved, .pages = lease.ids.items });
++    f.pool.finish(&lease); // the lane closes: its pages stay held for the copy, neither free nor eviction's
++    try testing.expectEqual(@as(usize, 6), f.pool.available());
++    try testing.expectEqual(@as(usize, 0), f.pool.reclaimable());
++    try testing.expect(p.vtable.parking.?(p.ctx));
++    try testing.expectEqual(@as(usize, 2), r.behind.?.coming(x.store.tree.pages)); // they come back without a request ending
++    try testing.expectError(error.Pending, p.vtable.unpark.?(p.ctx, 1));
++    while (rows.park.phase(r, 1).? == .writing) if (!rows.behind.pump(r)) rows.write.io.nap();
++    try testing.expectEqual(rows.park.Phase.ready, rows.park.phase(r, 1).?);
++    try testing.expect(!p.vtable.parking.?(p.ctx));
++    try testing.expectEqual(@as(usize, 8), f.pool.available());
++    for (ids) |id| @memset(&f.mem[id], 0xee); // the pages reused by another stream meanwhile
++    const back = try p.vtable.unpark.?(p.ctx, 1);
++    try testing.expectEqual(@as(usize, 2), back.pages.len);
++    try testing.expectEqualSlices(u8, &want, &@as(*Paged.State, @ptrCast(@alignCast(back.saved))).own);
++    try testing.expectEqualSlices(u8, &before[ids[0]], &f.mem[back.pages[0]]);
++    try testing.expectEqualSlices(u8, before[ids[1]][0 .. 44 * Paged.row], f.mem[back.pages[1]][0 .. 44 * Paged.row]); // rows 256..300
++    for (back.pages) |id| f.pool.release(id);
++    f.pool.gpa.free(back.pages);
++    Paged.snap_drop(&f, back.saved);
++    p.vtable.drop_park.?(p.ctx, 1);
++    try testing.expectEqual(@as(?rows.park.Phase, null), rows.park.phase(r, 1));
++    x.close();
++    try testing.expect(f.pool.idle() and f.pool.available() == 8);
++}
++
++test "TENSORFOLD_PREEMPT_TURN: parked streams come back on an idle engine once their records are written and read ahead (they waited forever once the read was in)" {
++    const a = testing.allocator;
++    var f: Paged = .{ .pool = try kv.Pool.init(a, 8, 256 * Paged.row) };
++    defer f.pool.deinit();
++    const x = (try Adapter.open(Paged, a, &f, 256, 4)).?;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
++    defer a.free(root);
++    const p = f.prompts.?;
++    try x.attachDisk(Paged, .{ .root = root, .identity = 7, .cap = 1 << 30, .floor = 0, .daily = 1 << 30, .spill = .evicted, .sync_writes = true }, 0);
++    const r = x.disk.?;
++    try rows.behind.open(r); // TENSORFOLD_ROWS_ASYNC=1
++    _ = try rows.prefetch.make(r, testing.io, .{}); // the serving host's reads ahead
++    var tokens: [301]u32 = undefined;
++    for (&tokens, 0..) |*tk, i| tk.* = @intCast(3000 + i);
++    // three streams park, each its own page; then nothing decodes, as on a host whose every stream is parked
++    var owns: [3][16]u8 = undefined;
++    for (0..3) |k| {
++        var lease: kv.Lease = .{};
++        try f.pool.promise(&lease, 1);
++        try f.pool.cover(&lease, 1, null);
++        @memset(&f.mem[lease.ids.items[0]], @intCast(0x40 + k));
++        const saved = try Paged.snap_save(&f, null, @intCast(30 + k));
++        owns[k] = @as(*Paged.State, @ptrCast(@alignCast(saved))).own;
++        try p.vtable.park.?(p.ctx, .{ .serial = k + 1, .tokens = tokens[0 .. 31 + k], .spans = &.{}, .at = @intCast(30 + k), .saved = saved, .pages = lease.ids.items });
++        f.pool.finish(&lease);
++    }
++    // the idle engine's turn, over and over: the writer pumped, then each parked stream asked to come back
++    var back: [3]?hooks.PagedState = @splat(null);
++    var turns: usize = 0;
++    while (turns < 20_000) : (turns += 1) {
++        _ = rows.behind.pump(r);
++        var all = true;
++        for (&back, 1..) |*b, serial| if (b.* == null) {
++            b.* = p.vtable.unpark.?(p.ctx, serial) catch |err| switch (err) {
++                error.Pending => null,
++                else => return err,
++            };
++            all = all and b.* != null;
++        };
++        if (all) break;
++        rows.write.io.nap();
++    }
++    try testing.expect(turns < 20_000); // every one came back
++    for (back, 0..) |b, k| {
++        const st = b.?;
++        try testing.expectEqualSlices(u8, &owns[k], &@as(*Paged.State, @ptrCast(@alignCast(st.saved))).own);
++        try testing.expectEqual(@as(u8, @intCast(0x40 + k)), f.mem[st.pages[0]][0]);
++        for (st.pages) |id| f.pool.release(id);
++        f.pool.gpa.free(st.pages);
++        Paged.snap_drop(&f, st.saved);
++        p.vtable.drop_park.?(p.ctx, k + 1);
++    }
++    try testing.expectEqual(@as(usize, 0), r.fetch.?.snapshot().held_reads); // each read ahead let go once read back
++    x.close();
++    try testing.expect(f.pool.idle() and f.pool.available() == 8);
++}
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 9b53aad69..314b9ec11 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -62,6 +62,8 @@ const stock_rules = [_]Rule{
+     .{ .name = "TENSORFOLD_PARALLEL", .scope = .common, .kind = .parallel, .trim = " \t", .min = 1, .max = 4096, .forms = "a whole number from 1 to 4096, or auto (up to 8 lanes; the --parallel flag wins when present)" },
+     .{ .name = "TENSORFOLD_PRESSURE_CACHE_PERCENT", .scope = .common, .kind = .percent, .trim = " \t", .forms = "a whole percentage from 0 to 100" },
+     .{ .name = "TENSORFOLD_PREFIX_WAIT_MS", .scope = .common, .kind = .u32, .trim = " \t", .first_digit = true, .forms = "whole milliseconds from 0 to 4294967295 (0 disables waiting)" },
++    .{ .name = "TENSORFOLD_PREEMPT_DAILY_GIB", .scope = .common, .kind = .u64, .trim = " \t", .first_digit = true, .max = 1 << 24, .forms = "whole GiB from 0 to 16777216 that park records may write a day (default 1024; 0 refuses every park)" },
++    .{ .name = "TENSORFOLD_PREEMPT_TURN", .scope = .common, .kind = .u32, .trim = " \t", .first_digit = true, .max = 65536, .forms = "a turn in whole tokens from 0 to 65536 (0 or unset: off)" },
+     .{ .name = "TENSORFOLD_PRIORITY_AGE_MS", .scope = .common, .kind = .u32, .trim = " \t", .first_digit = true, .forms = "whole milliseconds from 0 to 4294967295 (0 keeps foreground-first FIFO)" },
+     .{ .name = "TENSORFOLD_RESTORE_PREFETCH", .scope = .common, .kind = .u64, .trim = " \t", .first_digit = true, .forms = "a whole unsigned 64-bit read count (0 disables reading ahead; capped at 65536)" },
+     .{ .name = "TENSORFOLD_RESTORE_PREFETCH_GIB", .scope = .common, .kind = .u64, .trim = " \t", .first_digit = true, .forms = "a whole unsigned 64-bit GiB count (capped at 16777216)" },
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index d3a7d90ea..f0cd98e48 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -36,6 +36,11 @@ pub const valid = [_]Case{
+     .{ .name = "TENSORFOLD_PRESSURE_CACHE_PERCENT", .raw = "\t100 ", .n = 100 },
+     .{ .name = "TENSORFOLD_PRESSURE_CACHE_PERCENT", .raw = "0", .n = 0 },
+     .{ .name = "TENSORFOLD_PREFIX_WAIT_MS", .raw = "\t4294967295 ", .n = std.math.maxInt(u32) },
++    .{ .name = "TENSORFOLD_PREEMPT_DAILY_GIB", .raw = "0", .n = 0 },
++    .{ .name = "TENSORFOLD_PREEMPT_DAILY_GIB", .raw = " 1024\t", .n = 1024 },
++    .{ .name = "TENSORFOLD_PREEMPT_TURN", .raw = "0", .n = 0 },
++    .{ .name = "TENSORFOLD_PREEMPT_TURN", .raw = " 1024\t", .n = 1024 },
++    .{ .name = "TENSORFOLD_PREEMPT_TURN", .raw = "65536", .n = 65536 },
+     .{ .name = "TENSORFOLD_PRIORITY_AGE_MS", .raw = " 30000\t", .n = 30000 },
+     .{ .name = "TENSORFOLD_PULL_CONNECT_SECONDS", .raw = " 30\t", .n = 30 },
+     .{ .name = "TENSORFOLD_PULL_STALL_SECONDS", .raw = "4294967295", .n = std.math.maxInt(u32) },
+diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
+index 3ff8c9780..9fbfdffb4 100644
+--- a/zig/src/server/cli.zig
++++ b/zig/src/server/cli.zig
+@@ -170,7 +170,7 @@ pub const flags = [_]Flag{
+ };
+ 
+ /// The variables this binary honours as the Python engine does, then the CUDA build's or the Metal build's.
+-pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_REQUEST_LOG_REPLIES", "TENSORFOLD_REQUEST_JOURNAL", "TENSORFOLD_TOOL_ID_KEY_FILE", "TENSORFOLD_PHASE_METRICS", "TENSORFOLD_LIBPDFIUM", "TENSORFOLD_MAX_PDF_PAGES", "TENSORFOLD_DEVICE_CHECK", "HF_HOME", "HF_HUB_CACHE", "BRAVE_SEARCH_API_KEY", "TENSORFOLD_PARALLEL", "TENSORFOLD_VIDEO_TOKENS", "TF_LOAD_PREFETCH", "TENSORFOLD_PREFILL_SHARE", "TENSORFOLD_PREFILL_BUDGET", "TENSORFOLD_PREFILL_POLICY", "TENSORFOLD_PREFILL_TOKENS", "TENSORFOLD_PREFIX_WAIT_MS", "TENSORFOLD_PRIORITY_AGE_MS", "TENSORFOLD_PRESSURE_CACHE_PERCENT", "TENSORFOLD_RESTORE_PREFETCH", "TENSORFOLD_RESTORE_PREFETCH_GIB", "TENSORFOLD_RESTORE_PREFETCH_MS", "TENSORFOLD_PULL_CONNECT_SECONDS", "TENSORFOLD_PULL_STALL_SECONDS", "TF_CACHE_EVICT", "TF_SHARED_PRICE_LOG", "TF_STARTUP_RECEIPT", "TF_QWEN_PDL", "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK" } ++
++pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_REQUEST_LOG_REPLIES", "TENSORFOLD_REQUEST_JOURNAL", "TENSORFOLD_TOOL_ID_KEY_FILE", "TENSORFOLD_PHASE_METRICS", "TENSORFOLD_LIBPDFIUM", "TENSORFOLD_MAX_PDF_PAGES", "TENSORFOLD_DEVICE_CHECK", "HF_HOME", "HF_HUB_CACHE", "BRAVE_SEARCH_API_KEY", "TENSORFOLD_PARALLEL", "TENSORFOLD_VIDEO_TOKENS", "TF_LOAD_PREFETCH", "TENSORFOLD_PREFILL_SHARE", "TENSORFOLD_PREFILL_BUDGET", "TENSORFOLD_PREFILL_POLICY", "TENSORFOLD_PREFILL_TOKENS", "TENSORFOLD_PREFIX_WAIT_MS", "TENSORFOLD_PRIORITY_AGE_MS", "TENSORFOLD_PREEMPT_TURN", "TENSORFOLD_PREEMPT_DAILY_GIB", "TENSORFOLD_PRESSURE_CACHE_PERCENT", "TENSORFOLD_RESTORE_PREFETCH", "TENSORFOLD_RESTORE_PREFETCH_GIB", "TENSORFOLD_RESTORE_PREFETCH_MS", "TENSORFOLD_PULL_CONNECT_SECONDS", "TENSORFOLD_PULL_STALL_SECONDS", "TF_CACHE_EVICT", "TF_SHARED_PRICE_LOG", "TF_STARTUP_RECEIPT", "TF_QWEN_PDL", "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK" } ++
+     (if (cuda_build) [_][]const u8{ "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB", "TENSORFOLD_P2P_DIAGNOSTICS", "TENSORFOLD_P2P_PROBE" } else [_][]const u8{}) ++
+     (if (builtin.os.tag == .macos) [_][]const u8{"TF_Q27_PROFILE"} else [_][]const u8{});
+ pub const Args = @import("cli_args.zig").Args;
+diff --git a/zig/src/server/live.zig b/zig/src/server/live.zig
+index 12d7a5767..89fdf6f75 100644
+--- a/zig/src/server/live.zig
++++ b/zig/src/server/live.zig
+@@ -16,7 +16,7 @@ fn round1(x: f64) f64 {
+ /// /health's ``live``: open requests, how many wait, decode and prefill tokens a second.
+ pub fn snapshot(a: Allocator, status: api.Status) Allocator.Error!json.Value {
+     const o = try json.newObject(a);
+-    try o.put(a, "connections", try json.intValue(a, status.running + status.waiting));
++    try o.put(a, "connections", try json.intValue(a, status.running + status.waiting + status.parked_turns));
+     try o.put(a, "waiting", try json.intValue(a, status.waiting));
+     try o.put(a, "decode_tokens_per_second", .{ .float = round1(status.decode_tokens_per_second) });
+     try o.put(a, "prefill_tokens_per_second", .{ .float = round1(status.prefill_tokens_per_second) });
+@@ -26,9 +26,10 @@ pub fn snapshot(a: Allocator, status: api.Status) Allocator.Error!json.Value {
+ /// ``[tensorfold] 3 connections (1 waiting) · decode 142 tok/s · prefill 1,210 tok/s``.
+ pub fn line(buf: []u8, status: api.Status) []const u8 {
+     var w: std.Io.Writer = .fixed(buf);
+-    const open = status.running + status.waiting;
++    const open = status.running + status.waiting + status.parked_turns;
+     w.print("[tensorfold] {d} connection{s}", .{ open, if (open == 1) "" else "s" }) catch {};
+     if (status.waiting > 0) w.print(" ({d} waiting)", .{status.waiting}) catch {};
++    if (status.parked_turns > 0) w.print(" ({d} parked)", .{status.parked_turns}) catch {};
+     var d: [32]u8 = undefined;
+     var p: [32]u8 = undefined;
+     w.print(" \u{b7} decode {s} tok/s \u{b7} prefill {s} tok/s", .{ grouped(&d, round1(status.decode_tokens_per_second)), grouped(&p, round1(status.prefill_tokens_per_second)) }) catch {};
+diff --git a/zig/src/server/load_metrics.zig b/zig/src/server/load_metrics.zig
+index 78083ba4e..e30fdcb3b 100644
+--- a/zig/src/server/load_metrics.zig
++++ b/zig/src/server/load_metrics.zig
+@@ -44,6 +44,7 @@ pub fn render(w: *std.Io.Writer, s: ledger.Snapshot, id: Identity) !void {
+         try gauge(w, "requests_started_total", "counter", "Requests the engine accepted into its queue.", r.started);
+         try gauge(w, "requests_requeued_total", "counter", "Admitted requests that lost their lane for memory before a first token and queued again.", r.requeued);
+         try gauge(w, "background_yields_total", "counter", "Background prompt passes that gave their lane up because foreground work arrived.", r.yields);
++        try gauge(w, "requests_parked_total", "counter", "Decoding streams that parked on disk after their turn so a waiting request could run.", r.parked);
+     }
+     if (s.work) |k| {
+         try family(w, "scheduler_tokens_total", "counter", "Tokens the engine computed, restored or committed, by mode, as the work happened.");
+@@ -91,6 +92,7 @@ pub fn object(a: Allocator, s: ledger.Snapshot, now_s: f64, model: []const u8) A
+     try o.put(a, "refusals", .{ .object = refusals });
+     if (s.requests) |r| {
+         try o.put(a, "running", try json.intValue(a, r.running));
++        try o.put(a, "parked_turns", try json.intValue(a, r.parked_turns));
+         try o.put(a, "waiting", try json.intValue(a, r.waiting));
+         const by_reason = try json.newObject(a);
+         for (std.enums.values(reasons.Wait)) |x| try by_reason.put(a, @tagName(x), try json.intValue(a, r.waiting_by_reason[@backingInt(x)]));
+@@ -98,6 +100,7 @@ pub fn object(a: Allocator, s: ledger.Snapshot, now_s: f64, model: []const u8) A
+         try o.put(a, "requests_started", try json.intValue(a, r.started));
+         try o.put(a, "requests_requeued", try json.intValue(a, r.requeued));
+         try o.put(a, "background_yields", try json.intValue(a, r.yields));
++        try o.put(a, "requests_parked", try json.intValue(a, r.parked));
+         try o.put(a, "waiting_prompt_tokens", try json.intValue(a, r.waiting_prompt_tokens));
+         if (r.filling_left) |left| try o.put(a, "filling_prompt_tokens_left", try json.intValue(a, left));
+         try o.put(a, "fill_unknown", .{ .bool = r.fill_unknown });
+diff --git a/zig/src/server/metrics.zig b/zig/src/server/metrics.zig
+index 995550250..eed6be7b7 100644
+--- a/zig/src/server/metrics.zig
++++ b/zig/src/server/metrics.zig
+@@ -115,7 +115,7 @@ pub const Metrics = struct {
+     }
+ 
+     /// What the ledger says of an engine that cannot render live: parked (no engine values), or its last counts.
+-    pub const Parked = struct { parked: bool = false, running: u32 = 0, waiting: u32 = 0, generation: u64 = 0 };
++    pub const Parked = struct { parked: bool = false, running: u32 = 0, waiting: u32 = 0, parked_turns: u32 = 0, generation: u64 = 0 };
+ 
+     /// The scrape body without an engine read: the request and process families, and no engine value while parked.
+     pub fn renderParked(m: *Metrics, io: std.Io, w: *std.Io.Writer, view: Parked) !void {
+@@ -134,6 +134,7 @@ pub const Metrics = struct {
+         if (!view.parked) {
+             try gauge(w, "requests_running", "gauge", "Requests in prefill or decode.", view.running);
+             try gauge(w, "requests_waiting", "gauge", "Requests queued or held until a lane is free.", view.waiting);
++            try gauge(w, "requests_parked_turns", "gauge", "Requests whose decoding parked on disk until their next turn.", view.parked_turns);
+             try gauge(w, "generation_tokens_running", "gauge", "Generated tokens held by live streams.", view.generation);
+         }
+         try gauge(w, "prompt_tokens_total", "counter", "Prompt tokens of finished requests.", snap.prompt);
+@@ -184,6 +185,7 @@ pub const Metrics = struct {
+         }
+         try gauge(w, "requests_running", "gauge", "Requests in prefill or decode.", status.running);
+         try gauge(w, "requests_waiting", "gauge", "Requests queued or held until a lane is free.", status.waiting);
++        try gauge(w, "requests_parked_turns", "gauge", "Requests whose decoding parked on disk until their next turn.", status.parked_turns);
+         try gauge(w, "generation_tokens_running", "gauge", "Generated tokens held by live streams.", status.generation_tokens);
+         try gauge(w, "prompt_tokens_total", "counter", "Prompt tokens of finished requests.", snap.prompt);
+         if (info.prompt_cache_capacity) |c| {
+diff --git a/zig/src/server/status_routes.zig b/zig/src/server/status_routes.zig
+index 022abfddb..03ead2b2f 100644
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -226,14 +226,15 @@ fn ledgerCounts(status: *api.Status, snap: api.load_ledger.Snapshot) void {
+     const r = snap.requests orelse return;
+     status.running = r.running;
+     status.waiting = r.waiting;
+-    status.preemptions = r.requeued + r.yields;
++    status.parked_turns = r.parked_turns;
++    status.preemptions = r.requeued + r.yields + r.parked;
+ }
+ 
+ /// The fallback body's counts, never a zero: none when the ledger is parked or the parked stub (`stub`) answered.
+ fn parkedView(snap: api.load_ledger.Snapshot, status: api.Status, stub: bool) @import("metrics.zig").Metrics.Parked {
+     const hide = snap.parked or stub;
+-    const r = snap.requests orelse return .{ .parked = hide, .running = status.running, .waiting = status.waiting, .generation = status.generation_tokens };
+-    return .{ .parked = hide, .running = r.running, .waiting = r.waiting, .generation = status.generation_tokens };
++    const r = snap.requests orelse return .{ .parked = hide, .running = status.running, .waiting = status.waiting, .parked_turns = status.parked_turns, .generation = status.generation_tokens };
++    return .{ .parked = hide, .running = r.running, .waiting = r.waiting, .parked_turns = r.parked_turns, .generation = status.generation_tokens };
+ }
+ 
+ test "the fallback body hides engine counts the parked stub answered, also while the ledger is not yet parked" {
+@@ -277,7 +278,7 @@ pub fn stats(srv: *Server, conn: *Conn, a: Allocator) void {
+     var work: ?api.load_ledger.Work = null;
+     const snap = srv.load.read();
+     if (snap.requests != null) {
+-        preemptions = snap.requests.?.requeued + snap.requests.?.yields;
++        preemptions = snap.requests.?.requeued + snap.requests.?.yields + snap.requests.?.parked;
+         requeued = snap.requests.?.requeued;
+         work = snap.work;
+     }
+diff --git a/zig/tests/fixtures/pocket-serving-approved.tsv b/zig/tests/fixtures/pocket-serving-approved.tsv
+index b0ce6bb4d..82e67114a 100644
+--- a/zig/tests/fixtures/pocket-serving-approved.tsv
++++ b/zig/tests/fixtures/pocket-serving-approved.tsv
+@@ -6,9 +6,9 @@ zig/src/families/flashnext/cuda_batch.zig	834124ef68abd4c634d856cfc29a6bd762c6f4
+ zig/src/families/flashnext/cuda_batch_state.zig	4a10710b644f995c1f202dda94ef0479accf4e157dd03974b21d7c6940748444	0	1.1.2 increments 235 (#1046), 236 (#1046), 237 (#1046), 238 (#1046), 239 (#1046), 240 (#1046), 242 (#1046), 244 (#1046); approved 20 Oct 2026; Lokinfer fork: patch 0003,patch 0006,patch 0007,TF_KV_SHARE
+ zig/src/families/flashnext/cuda_config.zig	fd2b9e11dbf9265fb95abdc22f39154416b8b2f379489bb1a6df88901a3f8c41	0
+ zig/src/families/flashnext/cuda_glue.zig	664c4f859225d9d926ffaf7dc6029290c633b2970b8cebd2a1d2789f3a78b16c	0	1.1.2 increments 235 (#1046), 237 (#1046), 239 (#1046); approved 20 Oct 2026; Lokinfer fork: patch 0003,patch 0009,patch 0011
+-zig/src/families/flashnext/cuda_lanes.zig	b869167332b4a859388f7a818a194757188b52bd9cdb6dd678f4e7317b99779b	0	1.1.2 increments 158 (#1062), 162, 248 (#1046); approved 20 Oct 2026; Lokinfer fork: decision scores run in steps beside decoding streams,patch 0003,patch 0006,patch 0007,patch 0010,patch 0011,TF_KV_SHARE,TF_KV_SHARE below_page
++zig/src/families/flashnext/cuda_lanes.zig	e2294366ff76f5eed93ffa2930bd653de719bcf74f1575882b3a6eea8261595e	0	1.1.2 increments 158 (#1062), 162, 248 (#1046); approved 20 Oct 2026; Lokinfer fork: decision scores run in steps beside decoding streams,patch 0003,patch 0006,patch 0007,patch 0010,patch 0011,TF_KV_SHARE,TF_KV_SHARE below_page,TENSORFOLD_PREEMPT_TURN park and return
+ zig/src/families/flashnext/cuda_lanes_load.zig	0656bb9bd33bead6c3ed011d6cd529d303887c75eb8ac76f2bdd2a3a73d52a2e	0	1.1.2 increments 242 (#1046), 248 (#1046); approved 20 Oct 2026; Lokinfer fork: patch 0003,patch 0006,patch 0007,patch 0009,patch 0010,patch 0011,TF_KV_SHARE
+-zig/src/families/flashnext/cuda_launch.zig	18ce7897140e87b821f40534fa8dd758d0ad5c9ec36b6bfc49ac4ffd51ec7587	0	1.1.2 increments 235 (#1046), 237 (#1046), 243 (#1046), 245 (#1046), 250 (#1046); approved 20 Oct 2026; Lokinfer fork: patch 0003,patch 0010
++zig/src/families/flashnext/cuda_launch.zig	811318cf27a42df282fcce651e9d182d3151207db57519b377ab5c1ce6d47f71	0	1.1.2 increments 235 (#1046), 237 (#1046), 243 (#1046), 245 (#1046), 250 (#1046); approved 20 Oct 2026; Lokinfer fork: patch 0003,patch 0010,TENSORFOLD_PREEMPT_TURN park and return
+ zig/src/families/flashnext/cuda_prompt.zig	c40f7d416f3b26ecbbd3a2538588a493c19d2b43a53a413e376cd4df1607b104	0	1.1.2 increments 242 (#1046), 248 (#1046); approved 20 Oct 2026; Lokinfer fork: patch 0003,patch 0006,patch 0007,patch 0009,patch 0011
+ zig/src/families/flashnext/cuda_prompt_load.zig	da6d105625c5385e7927d05c6062cdcb32ae1603b4f2a63ece662e298c00286c	0
+ zig/kernels/cuda/ck_lane.cu	913a0df7bef408ed561c657de74356b3fcb67e328552d6b2b18d4d77df1252d3	0	commits c0a58fd30; HELD: must be re-qualified by the LW device gates on the 1.1.1 candidate
+@@ -49,7 +49,7 @@ zig/src/cuda/tp_watch.zig	3525ef0340e35bf2f626587e63fb2be4e093a01d91631a65b94022
+ zig/src/families/flashnext/cuda_attn.zig	eb351a8a3f30e0014c34393e8f63791b8fc611710a5bdca06aeecb2955a6c152	0	1.1.2 increments S1 checkpoint security; approved 20 Oct 2026
+ zig/src/families/flashnext/cuda_collective.zig	d456cc58f3d81f38d88ce5bbe4aef90ff0590511907a01c4351d4c2626cadf0a	0	1.1.2 increments 155; approved 20 Oct 2026
+ zig/src/families/flashnext/cuda_embed_main.zig	2b596788cccd420368fe803676e8ad45a4f0bf7a115a6cd8cbde9151cbf1e597	0	1.1.2 increments S1 checkpoint security; approved 20 Oct 2026
+-zig/src/families/flashnext/cuda_lanes_restore_test.zig	e60eaf1bbe538ca04824ec980af4c918ec32a4ed0ef28e3d65ead47d18c95cdb	0	1.1.2 increments 175 (#1034); approved 20 Oct 2026; Lokinfer fork: patch 0009
++zig/src/families/flashnext/cuda_lanes_restore_test.zig	f23ba53ef832bf1d1d01a18c0c4573072c285cdb870371f55ca4a0f44f5f6871	0	1.1.2 increments 175 (#1034); approved 20 Oct 2026; Lokinfer fork: patch 0009,TENSORFOLD_PREEMPT_TURN park and return
+ zig/src/families/flashnext/cuda_mix.zig	631ca986ab3a56cb55c51b1def31b0598a75cdfe4f85663019cfbc611301128c	0	1.1.2 increments S1 checkpoint security; approved 20 Oct 2026
+ zig/src/families/flashnext/cuda_mtp.zig	03f21e7c5b0375b07755c7e2b2a1e51ee4ca57ff132f6161a1fb3675df1dcf39	0	1.1.2 increments 158 (#1062), 162, 240 (#1046); approved 20 Oct 2026; Lokinfer fork: patch 0003,patch 0010,TF_FLASHNEXT_DRAFT_VOCAB
+ zig/src/families/flashnext/cuda_mtp_check.zig	a91bae9a4f774c71162e16d123ebac5fe69c61236a798c1559fc8be41ba5a245	0	1.1.2 increments 158 (#1062); approved 20 Oct 2026
+@@ -63,9 +63,10 @@ zig/src/families/flashnext/cuda_rank_wire.zig	d4de46419b4c9e927993087d9fa1445fff
+ zig/kernels/cuda/qmmf.cu	75bf5c43ece181b7b7b99d8988fc3b05811eddcd2b59ad51f8f76bc1cfab5480	0	Lokinfer fork: patch 0004
+ zig/src/cuda/qmmf.zig	f2c7c879c35c4346390be9c19c0872acfcefb5e2c9ab358a7120ccaee87f45b3	0	Lokinfer fork: patch 0004
+ zig/src/families/flashnext/cuda_images.zig	55a4416ab5fa2c1f61953495715575c5b66bf22b199a7b03ef18d009f2054d26	0	Lokinfer fork: patch 0003,patch 0005,patch 0009
+-zig/src/families/flashnext/cuda_images_test.zig	3727b1502023dc06a43c61a1c82c9269550b17cf38267341c96c4d50c947055d	0	Lokinfer fork: patch 0009
+-zig/src/families/flashnext/cuda_lanes_admission_test.zig	61c6d3647e8171905f106dc8d5b47beacb63520796fe2019992c68a620d04a2e	0	Lokinfer fork: patch 0009
++zig/src/families/flashnext/cuda_images_test.zig	5950a108a01dbd26cedb64aa3765b766f47068879d3875a5f0a2deed1b64e2a6	0	Lokinfer fork: patch 0009,TENSORFOLD_PREEMPT_TURN park and return
++zig/src/families/flashnext/cuda_lanes_admission_test.zig	82e0aa33bcf517cff884d6bc55fadf0a0460c406c1d333f29b3a68152fe04434	0	Lokinfer fork: patch 0009,TENSORFOLD_PREEMPT_TURN park and return
+ zig/src/families/flashnext/cuda_media.zig	3bce7d7bc95b14bb4b6a1457cbfecc35a1f684537b8b8264e2fcc320bbef3c02	0	Lokinfer fork: patch 0003,patch 0009
+ zig/src/families/flashnext/cuda_mtp_draft.zig	405d475ed3dfa7f4c6ea7e121cfc924782b52e5dc31b4da9aceb2c51e449cb64	0	Lokinfer fork: patch 0003,patch 0009,patch 0010,patch 0011
+-zig/src/families/flashnext/cuda_snap.zig	efea610cd1c22928be043eaa86b2bbcd14d89c91c03781cb67514a5c9f7695c2	0	Lokinfer fork: patch 0003,patch 0009,patch 0010,patch 0011,TF_KV_SHARE
+-zig/src/core/lane_host.zig	9c36db8877cb9d9a1b68c4424c9d568765f83631e9f259acefa7a9db13b16f2c	0	Lokinfer fork: a decision's questions read their shared input once,decision scores run in steps beside decoding streams,TF_KV_SHARE
++zig/src/families/flashnext/cuda_snap.zig	a6684db0b2376a4f4a7e9bf408a9c5fb6c7c34189af346f3aa79f4fae4528273	0	Lokinfer fork: patch 0003,patch 0009,patch 0010,patch 0011,TF_KV_SHARE,TENSORFOLD_PREEMPT_TURN parked snapshot
++zig/src/core/lane_host.zig	18cd46aa3f22c4b64782a7ce825be6f6e05649dea9f8c09cc5acb79dd557ac1b	0	Lokinfer fork: a decision's questions read their shared input once,decision scores run in steps beside decoding streams,TF_KV_SHARE,TENSORFOLD_PREEMPT_TURN turns
++zig/src/core/lane_host_run.zig	27ce8372f08ca4aa67a7ee0816ab585f39fa98b45ad9735a72c13c072f54121a	0	Lokinfer fork: TENSORFOLD_PREEMPT_TURN turns
