@@ -22,6 +22,8 @@ default; replies are the same with each of them on. Measured on one DGX Spark:
   62,911 tokens at 2,244 tok/s against 2,160 with the exact kernels; the relaxed tile gives 2,361 but is not exact.
 - `0028`: a finished request gives its pages back in constant time each (25,003 pages took over a second before), the
   disk tier reads a portable clock, and the server test goldens list the identities capability.
+- Published as `ghcr.io/loke-60000/qwen3.8-flash-next-single-dgx-spark-tensorfold:v1.3.7-b336654-c407a32381c1`
+  (`sha256:abbf5135…`), pinned by digest in `scripts/config.sh`.
 
 **2026-11-29: TensorFold v1.3.7 (`b3366549`), with the patches replayed on it and two new ones (`0019`, `0020`).**
 - `0001` (NVIDIA's quantized vision tower) is gone: v1.3.7 ships the same decoder and tests. `0002` to `0018` are the

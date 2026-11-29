@@ -102,11 +102,11 @@ image_hash() {
 }
 GHCR_IMAGE="${GHCR_IMAGE:-ghcr.io/loke-60000/qwen3.8-flash-next-single-dgx-spark-tensorfold}"
 # The published image of the current patch set (scripts/publish-image.sh): prepare.sh pulls it by digest while the patch hash matches IMAGE_TAG.
-# .github/workflows/image.yml published this one (run 46247272474). With other patches, prepare.sh tries $GHCR_IMAGE:<tag> and otherwise builds locally.
+# .github/workflows/image.yml published this one (run 46307825588). With other patches, prepare.sh tries $GHCR_IMAGE:<tag> and otherwise builds locally.
 # The v1.2.7 patch set's image stays published as v1.2.7-93a2e93-48f54ae19c61, sha256:3136e0809c05bb85ae05eb457acbd68748d717e83a5993ddddf93b3f9446dd77.
 # MiaAI-Lab's v1.1.4 image stays in ghcr.io/miaai-lab/qwen3.8-flash-next-single-dgx-spark-tensorfold: v1.1.4-eab8582-4baf16137ecd, sha256:5c6c42b9747318c1cd8b6cb85cb69493fff2e82cb23b61e49b9cf54cd09ac28e.
-IMAGE_TAG="${IMAGE_TAG:-v1.3.7-b336654-d7f5229af8b5}"
-IMAGE_DIGEST="${IMAGE_DIGEST:-sha256:80fa8b9b8f41f3143bb8155cfaf7ee0bd7c1a2b4d8cd0556a121dbdaf7745170}"
+IMAGE_TAG="${IMAGE_TAG:-v1.3.7-b336654-c407a32381c1}"
+IMAGE_DIGEST="${IMAGE_DIGEST:-sha256:abbf51353d839fd858453f31f5dc45fbe19a44f4cf0c857fb32cd168a1320465}"
 prebuilt_image() {
   local tag="${TF_TAG}-$(image_hash)"
   if [[ "$tag" == "$IMAGE_TAG" && -n "$IMAGE_DIGEST" ]]; then echo "$GHCR_IMAGE@$IMAGE_DIGEST"; else echo "$GHCR_IMAGE:$tag"; fi
