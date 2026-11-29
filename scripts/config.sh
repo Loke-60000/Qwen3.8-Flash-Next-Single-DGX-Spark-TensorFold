@@ -199,6 +199,9 @@ export TENSORFOLD_DECISION_IDS="${TENSORFOLD_DECISION_IDS:-}"
 SPILL_DIR="${SPILL_DIR:-$HOME/.cache/tensorfold-qwen38/spilled}"
 SPILL_DAILY_GIB="${SPILL_DAILY_GIB:-24}"
 SPILL_MIN_FREE_GIB="${SPILL_MIN_FREE_GIB:-200}"
+# A file with a 256-bit key (32 raw bytes or 64 hex digits) encrypts the states written under SPILL_DIR with AES-256-GCM
+# (patch 0020). Keep it outside SPILL_DIR, owner-only: it is mounted read-only into the container. Empty: written as plain files.
+ROWS_KEY_FILE="${ROWS_KEY_FILE:-}"
 export TENSORFOLD_ROWS_SYNC="${TENSORFOLD_ROWS_SYNC:-1}"
 export TENSORFOLD_ROWS_MIN_TOKENS="${TENSORFOLD_ROWS_MIN_TOKENS:-16384}"
 THINKING="${THINKING:-1}"

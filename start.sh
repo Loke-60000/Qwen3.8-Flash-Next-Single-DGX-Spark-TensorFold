@@ -14,6 +14,7 @@
 # Settings, from the environment or ./.env (scripts/config.sh):
 #   serving  CONTEXT, PARALLEL, MAX_TOKENS, PROMPT_CACHE_GIB, THINKING, DRAFTS, TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT
 #   files    CHECKPOINT (nvfp4 | int4), MODEL_ID, MODEL_REVISION, HF_CACHE, KERNEL_CACHE, STATE_DIR
+#   disk     SPILL_GIB, SPILL_DIR, SPILL_DAILY_GIB, SPILL_MIN_FREE_GIB, ROWS_KEY_FILE (a key file that encrypts the states on disk)
 #   vision   VISION (0|1), VISION_URLS (0|1, public https media), PDF (0|1, PDF document parts through the engine's PDFium),
 #            VIDEO (0|1, video parts; puts the image's libtfvideo.so, FFmpeg 9.0.2, on the loader's path)
 #   ablit    ABLIT=1 serves NVIDIA's FP4 with the Keys house-qsa abliteration overlay (gated; needs an HF token); 0 is stock (default);
@@ -42,7 +43,7 @@ for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }
 for v in THINKING DRAFTS VISION VISION_URLS PDF VIDEO; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
 [[ "$PDF" != 1 || "$VISION" == 1 ]] || die "PDF=1 renders pages through the vision path: start it with VISION=1 (the default)"
 [[ "$VIDEO" != 1 || "$VISION" == 1 ]] || die "VIDEO=1 decodes through the vision path: start it with VISION=1 (the default)"
-(( CONTEXT <= 262144 )) || die "CONTEXT=$CONTEXT is past 262,144: TensorFold 1.2.7's Flash Next engine has no YaRN extension"
+(( CONTEXT <= 262144 )) || die "CONTEXT=$CONTEXT is past 262,144: TensorFold 1.3.7's Flash Next engine has no YaRN extension"
 DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 
 SERVE_ARGS=(--context "$CONTEXT" --parallel "$PARALLEL" --max-tokens "$MAX_TOKENS"
@@ -66,6 +67,11 @@ if [[ -n "$SPILL_GIB" ]]; then
   mkdir -p "$SPILL_DIR" || die "cannot make SPILL_DIR $SPILL_DIR"
   SERVE_ARGS+=(--spill-gib "$SPILL_GIB" --learn-daily-gib "$SPILL_DAILY_GIB" --learn-min-free-gib "$SPILL_MIN_FREE_GIB")
   SPILL_ARGS=(-v "$SPILL_DIR":/root/.cache/tensorfold/spilled)
+  if [[ -n "$ROWS_KEY_FILE" ]]; then
+    [[ -r "$ROWS_KEY_FILE" && -s "$ROWS_KEY_FILE" ]] || die "ROWS_KEY_FILE $ROWS_KEY_FILE is not a readable key file"
+    [[ "$(readlink -f "$ROWS_KEY_FILE")" != "$(readlink -f "$SPILL_DIR")"/* ]] || die "ROWS_KEY_FILE is inside SPILL_DIR: anyone who can read the states could read the key"
+    SPILL_ARGS+=(-v "$(readlink -f "$ROWS_KEY_FILE")":/run/tensorfold/rows.key:ro -e TENSORFOLD_ROWS_KEY_FILE=/run/tensorfold/rows.key)
+  fi
 fi
 [[ "$MAX_VIDEOS" =~ ^[0-9]+$ ]] || die "MAX_VIDEOS is a count, not $MAX_VIDEOS"
 [[ "$TENSORFOLD_VIDEO_TOKENS" =~ ^[0-9]+$ ]] || die "TENSORFOLD_VIDEO_TOKENS is a token count, not $TENSORFOLD_VIDEO_TOKENS"

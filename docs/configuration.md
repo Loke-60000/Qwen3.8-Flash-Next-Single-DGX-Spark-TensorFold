@@ -16,6 +16,7 @@ Settings go in `.env` beside `start.sh` as `KEY=value` lines, which are read and
 | `SPILL_MIN_FREE_GIB` | `200` | Free disk the disk tier always leaves. |
 | `TENSORFOLD_ROWS_MIN_TOKENS` | `16384` | Shorter states stay off the disk, since prefilling them costs less than writing them. |
 | `TENSORFOLD_ROWS_RETURNING` | off | `1`: with `TF_KV_SHARE`, the disk tier writes an evicted state only when its conversation came back, a later prompt resumed it, or it is a shared system cut (patch `0018`). One-off prompts never reach the SSD. |
+| `ROWS_KEY_FILE` | off | A key file (32 raw bytes or 64 hex digits) that encrypts the states the disk tier writes, with AES-256-GCM (patch `0020`). Someone who copies the disk then can't read the conversations. Keep it outside `SPILL_DIR`, readable by the owner only: `start.sh` mounts it read-only and refuses a key inside `SPILL_DIR`. Make one with `head -c 32 /dev/urandom > ~/.config/rows.key && chmod 600 ~/.config/rows.key`. |
 | `DRAFT_VOCAB` | built-in | The tokens the draft head can propose (patch `0014`). Empty keeps the built-in list, `all` allows every token, and a list file gives your own list. `scripts/draft-vocab-fr-de.txt` adds French and German, for +10% and +18% decode with English and code unchanged. |
 | `TENSORFOLD_DECISION_IDS` | off | Decision model ids, as `id=base` entries (patches `0015` to `0017`). |
 | `TENSORFOLD_DECISION_SHARE` | `0.1` | The share of the engine's time that decisions may take while other requests decode. |
