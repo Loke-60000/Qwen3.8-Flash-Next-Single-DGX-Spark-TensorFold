@@ -336,9 +336,10 @@ patches to it are under TensorFold's licenses.
   ([Loke-60000/Qwen3.8-Flash-Next-FP4-Local-house-qsa-directions](https://huggingface.co/Loke-60000/Qwen3.8-Flash-Next-FP4-Local-house-qsa-directions)).
 - **Model:** [Qwen3.8 Flash Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) by the Qwen team (Alibaba).
 - **Checkpoint:** NVIDIA's [FP4 QAD export](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) (Model Optimizer).
-- **Lab patches `0006` to `0017`, benchmarks and this README:** Loke-60000.
+- **Lab patches `0006` to `0018`, benchmarks and this README:** Loke-60000.
 - **Card photos:** public domain, from NASA (Apollo 8, Apollo 17, the International Space Station, the Solar Dynamics
-  Observatory and Armstrong Flight Research Center) and NOAA, through Wikimedia Commons.
+  Observatory, Armstrong Flight Research Center, and Cassini with JPL-Caltech and the Space Science Institute) and NOAA,
+  through Wikimedia Commons.
 - **Card typeface:** [IBM Plex Sans](https://github.com/IBM/plex), SIL Open Font License.
 - **DGX Spark drawing on the cards:** by Loke-60000, not published separately. NVIDIA, DGX Spark and Qwen are trademarks of
   their owners.
