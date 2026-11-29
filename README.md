@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/A-flash-header-v46.jpg" alt="Qwen3.8 Flash Next NVFP4 on one DGX Spark. 80 tok/s on one coding request. Prose at 99.5, 175, 283.9 and 334.9 tok/s total with 2, 4, 8 and 15 requests at once" width="100%">
+  <img src="docs/images/A-flash-header-v51.jpg" alt="Qwen3.8 Flash Next NVFP4 on one DGX Spark. 86 tok/s on one coding request. Prose at 101.1, 174.9, 276.6 and 372.8 tok/s total with 2, 4, 8 and 15 requests at once" width="100%">
 </p>
 
 # Qwen3.8 Flash Next on one DGX Spark
@@ -24,7 +24,7 @@ token. An abliterated id only changes its own requests. MiaAI-Lab's README, with
 All numbers come from one DGX Spark (GB10, 128 GB) running this branch with up to 15 requests at once. The KV cache
 holds keys in fp8 and values in NVFP4, the server drafts with MTP, and replies are greedy.
 
-![Speed by requests at once. Total tok/s, tok/s per request and time to first token, for prose and code, from 1 to 15 requests](docs/images/A-flash-concurrency-v46.jpg)
+![Speed by requests at once. Total tok/s, tok/s per request and time to first token, for prose and code, from 1 to 15 requests](docs/images/A-flash-concurrency-v51.jpg)
 
 <details>
 <summary>Exact numbers</summary>
@@ -34,20 +34,20 @@ reasoning prose. Total is the sum of the requests' decode speeds.
 
 | Requests at once | Prose, total tok/s | Prose, each request | Prose, first token | Code, total tok/s | Code, each request | Code, first token |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 51.1 | 51.1 | 59 ms | 47.6 | 47.6 | 58 ms |
-| 2 | 99.5 | 49.8 | 90 ms | 89.8 | 44.9 | 89 ms |
-| 4 | 175.0 | 43.7 | 151 ms | 161.0 | 40.3 | 149 ms |
-| 5 | 206.9 | 41.4 | 183 ms | 186.4 | 37.3 | 179 ms |
-| 8 | 283.9 | 35.5 | 270 ms | 260.0 | 32.5 | 267 ms |
-| 12 | 326.7 | 27.2 | 393 ms | 306.1 | 25.5 | 389 ms |
-| 15 | 334.9 | 22.3 | 484 ms | 321.3 | 21.4 | 481 ms |
+| 1 | 52.6 | 52.6 | 144 ms | 49.3 | 49.3 | 138 ms |
+| 2 | 101.1 | 50.6 | 216 ms | 91.8 | 45.9 | 210 ms |
+| 4 | 174.9 | 43.7 | 362 ms | 161.9 | 40.5 | 349 ms |
+| 5 | 205.6 | 41.1 | 434 ms | 187.2 | 37.4 | 419 ms |
+| 8 | 276.6 | 34.6 | 657 ms | 256.3 | 32.0 | 628 ms |
+| 12 | 315.7 | 26.3 | 947 ms | 298.6 | 24.9 | 909 ms |
+| 15 | 372.8 | 24.9 | 1,162 ms | 343.2 | 22.9 | 1,115 ms |
 
 </details>
 
 How fast one request decodes depends on the task, because MTP drafting helps most when the model's next tokens are
 easy to guess.
 
-![Decode speed by task, one request. Edit code 226-232 tok/s, write code 74.3, English prose 46.7, French prose 39.1](docs/images/A-flash-tasks-v46.jpg)
+![Decode speed by task, one request. Edit code 244-248 tok/s, write code 77.7, English prose 48.9, French prose 44.5](docs/images/A-flash-tasks-v51.jpg)
 
 <details>
 <summary>Exact numbers</summary>
@@ -57,55 +57,55 @@ section below.
 
 | Task | Decode tok/s | Drafts kept |
 | --- | ---: | ---: |
-| Edit code | 226-232 | 92% |
-| Write code | 74.3 | 73% |
-| English prose | 46.7 | 50% |
-| French prose | 39.1 | 50% |
-| German prose | 43.8 | 51% |
+| Edit code | 244-248 | 92% |
+| Write code | 77.7 | 73% |
+| English prose | 48.9 | 50% |
+| French prose | 44.5 | 52% |
+| German prose | 45.6 | 51% |
 
 </details>
 
 Editing code is the fastest case. The reply copies most of the file from the prompt, so the engine drafts those tokens
 straight from it and keeps nearly every draft.
 
-![Decode speed when editing code. A 395-line file at 273.3 tok/s, a 76-line file at 226-232 tok/s, new code at 78-84 tok/s](docs/images/A-flash-edit-v46.jpg)
+![Decode speed when editing code. A 396-line file at 287.8 tok/s, a 76-line file at 244-248 tok/s, new code at 86-87 tok/s](docs/images/A-flash-edit-v51.jpg)
 
 <details>
 <summary>Exact numbers</summary>
 
 | Task | Prompt tokens | Output tokens | Decode tok/s | Drafts kept |
 | --- | ---: | ---: | ---: | ---: |
-| Rename a function in a 395-line file, whole file out | 4,574 | 1,500 | 273.3 | 99.9% |
-| Rename a function in a 76-line file, whole file out | 1,172 | 1,125 | 226-232 | 91.7% |
-| Write an LRU cache class with tests | 46 | 494 | 78-84 | 72.2% |
+| Rename a function in a 396-line file, whole file out | 4,587 | 1,500 | 287.8 | 99.9% |
+| Rename a function in a 76-line file, whole file out | 1,161 | 1,125 | 244-248 | 92.4% |
+| Write an LRU cache class with tests | 46 | 494 | 86-87 | 72.2% |
 
 </details>
 
 ## Long prompts and conversations
 
-The window is 262,144 tokens. Prefill holds about 2,200 tok/s at any length, and decode loses only 12% between an empty
-context and 204K tokens.
+The window is 262,144 tokens. Prefill runs at 2,164 to 2,390 tok/s at any length, and decode loses 13% between an
+empty context and 209K tokens.
 
-![Speed with long prompts. Prefill about 2,167 tok/s up to 126K tokens. Decode 80.3 tok/s at no context, down to 70.8 at 204K](docs/images/A-flash-long-context-v46.jpg)
+![Speed with long prompts. Prefill 2,164 tok/s at 126K tokens. Decode 86.3 tok/s at no context, down to 75.3 at 209K](docs/images/A-flash-long-context-v51.jpg)
 
 <details>
 <summary>Exact numbers</summary>
 
 | Prompt tokens | Prefill seconds | Prefill tok/s |
 | ---: | ---: | ---: |
-| 4,003 | 1.82 | 2,178 |
-| 7,928 | 3.84 | 2,053 |
-| 15,769 | 7.12 | 2,207 |
-| 31,489 | 14.20 | 2,215 |
-| 62,914 | 28.26 | 2,225 |
-| 125,723 | 58.01 | 2,167 |
+| 3,983 | 1.73 | 2,313 |
+| 7,926 | 3.32 | 2,390 |
+| 15,775 | 6.68 | 2,364 |
+| 31,470 | 13.47 | 2,340 |
+| 62,893 | 27.32 | 2,307 |
+| 125,713 | 58.18 | 2,164 |
 
 | Context tokens | Decode tok/s | Time to first token (cold) |
 | ---: | ---: | ---: |
-| 46 | 80.3 | 0.26 s |
-| 31,570 | 79.6 | 13.22 s |
-| 100,924 | 76.8 | 44.51 s |
-| 204,263 | 70.8 | 103.35 s |
+| 46 | 86.3 | 0.14 s |
+| 30,544 | 81.6 | 12.91 s |
+| 100,924 | 81.8 | 51.88 s |
+| 208,576 | 75.3 | 105.07 s |
 
 </details>
 
@@ -123,27 +123,28 @@ Four things keep long agent sessions and their sub-agents cached:
 - **The disk tier** (`SPILL_GIB`, patch `0012`) writes a state pushed out of memory to the SSD and reads it back when
   its conversation returns. It does the same for states on shared pages.
 
-![Time to first token, cold and cached. A 182K-token conversation takes 86.97 s cold and 0.22 s with 182K tokens cached. A 46K-token conversation takes 19.81 s cold and 3.64 s read back from disk](docs/images/A-flash-next-turn-v49.jpg)
+![Time to first token, cold and cached. A 182K-token conversation takes 86.96 s cold and 0.21 s with 182K tokens cached. A 46K-token conversation takes 19.73 s cold and 0.43 s read back from disk](docs/images/A-flash-next-turn-v51.jpg)
 
 <details>
 <summary>Exact numbers</summary>
 
 | Case | Prompt tokens | Cached tokens | Time to first token |
 | --- | ---: | ---: | ---: |
-| 182K conversation, first turn | 181,602 | 0 | 86.97 s |
-| 182K conversation, next turn | 181,623 | 181,504 | 0.22 s |
-| 46K conversation, first turn | 45,687 | 0 | 19.81 s |
-| 46K conversation, back from the disk tier | 45,687 | 45,568 | 3.64 s |
+| 182K conversation, first turn | 181,602 | 0 | 86.96 s |
+| 182K conversation, next turn | 181,623 | 181,504 | 0.21 s |
+| 46K conversation, first turn | 45,687 | 0 | 19.73 s |
+| 46K conversation, back from the disk tier | 45,687 | 45,568 | 0.43 s |
 
 These numbers use the default settings, `TF_KV_SHARE=12` with `PROMPT_CACHE_GIB=4` and `SPILL_GIB=64`. Two 115K-token
-prompts pushed the 46K conversation out of memory before it came back, and its reply matched the cold one.
+prompts pushed the 46K conversation out of memory before it came back, and its reply matched the cold one. Writing an
+evicted 115K-token state to disk can add 1 to 3 s to the turn that pushes it out.
 
 </details>
 
 Sub-agents that start together with one system prompt share it the same way. The first agent prefills it, and the
 others wait for its pages instead of prefilling their own copy.
 
-![Sub-agents sharing one system prompt. 14 agents with the same 12K-token system prompt all reply in 16.9 s with shared pages and 81.3 s without, and the server prefills 12K tokens instead of 165K](docs/images/A-flash-swarm-v50.jpg)
+![Sub-agents sharing one system prompt. 14 agents with the same 12K-token system prompt all reply in 19.7 s with shared pages and 81.3 s without, and the server prefills 12K tokens instead of 165K](docs/images/A-flash-swarm-v51.jpg)
 
 <details>
 <summary>Exact numbers</summary>
@@ -154,10 +155,10 @@ others wait for its pages instead of prefilling their own copy.
 | 4 | no | 23.4 s | 13.51 s | 20.66 s | 47,239 |
 | 8 | no | 46.0 s | 32.26 s | 41.51 s | 94,569 |
 | 14 | no | 81.3 s | 47.46 s | 78.21 s | 165,289 |
-| 1 | yes | 7.0 s | 5.38 s | 5.38 s | 11,830 |
-| 4 | yes | 9.2 s | 5.59 s | 5.87 s | 11,859 |
-| 8 | yes | 11.7 s | 6.03 s | 6.99 s | 12,041 |
-| 14 | yes | 16.9 s | 6.95 s | 12.27 s | 12,397 |
+| 1 | yes | 6.8 s | 5.09 s | 5.09 s | 11,827 |
+| 4 | yes | 8.2 s | 5.31 s | 5.61 s | 11,951 |
+| 8 | yes | 11.0 s | 5.64 s | 6.47 s | 12,001 |
+| 14 | yes | 19.7 s | 6.47 s | 13.66 s | 12,397 |
 
 Each agent sends the same 11.8K-token system prompt and its own question and writes up to 128 tokens, with thinking off
 and greedy decoding (`tools/swarm_bench.py`). "No" is `TF_KV_SHARE=0`. Both settings give the same 27 replies.
@@ -191,9 +192,9 @@ A decision id answers choice, score and yes/no questions about an input without 
 probability of each option's label after one pass over the prompt. The questions in one request share that one read of
 the input, so each extra question costs only its own few tokens.
 
-![Decision API. 0.20 s for a yes/no answer on a 23-token input and 0.70 s on a 1,262-token input. 26 options cost about the same as 2. Decode keeps 96% of its speed while decisions run beside it](docs/images/A-flash-decision-api-v46.jpg)
+![Decision API. 0.19 s for a yes/no answer on a 23-token input and 0.69 s on a 1,262-token input. 26 options cost about the same as 2. Decode keeps 93% of its speed while decisions run beside it](docs/images/A-flash-decision-api-v51.jpg)
 
-![Decisions without generating text. Seconds to answer by number of questions on one input. A 1,262-token input goes from 0.70 s for 1 question to 2.17 s for 16](docs/images/A-flash-decisions-v46.jpg)
+![Decisions without generating text. Seconds to answer by number of questions on one input. A 1,262-token input goes from 0.69 s for 1 question to 2.11 s for 16](docs/images/A-flash-decisions-v51.jpg)
 
 <details>
 <summary>Exact numbers</summary>
@@ -203,17 +204,17 @@ alone.
 
 | Input tokens | 1 question | 2 | 4 | 8 | 16 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 23 | 0.20 s | 0.32 s | 0.51 s | 0.89 s | 1.65 s |
-| 283 | 0.33 s | 0.46 s | 0.65 s | 1.03 s | 1.80 s |
-| 1,262 | 0.70 s | 0.82 s | 1.02 s | 1.40 s | 2.17 s |
-| 5,313 | 2.45 s | 2.58 s | 2.78 s | 3.18 s | 3.96 s |
+| 23 | 0.19 s | 0.31 s | 0.49 s | 0.85 s | 1.59 s |
+| 283 | 0.32 s | 0.45 s | 0.63 s | 1.00 s | 1.74 s |
+| 1,262 | 0.69 s | 0.82 s | 1.00 s | 1.37 s | 2.11 s |
+| 5,313 | 2.46 s | 2.59 s | 2.77 s | 3.15 s | 3.90 s |
 
 | Options in one choice question (1,262-token input) | 2 | 3 | 5 | 10 | 26 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Seconds | 0.71 | 0.71 | 0.72 | 0.72 | 0.76 |
+| Seconds | 0.70 | 0.70 | 0.70 | 0.71 | 0.74 |
 
-A request that decodes 75.7 tok/s alone keeps 72.4 tok/s while decisions arrive back to back beside it, but the decisions
-wait longer. A 1-question decision then takes 4.4 s instead of 0.33 s on a 283-token input, and 36.5 s instead of 2.45 s
+A request that decodes 80.7 tok/s alone keeps 74.7 tok/s while decisions arrive back to back beside it, but the decisions
+wait longer. A 1-question decision then takes 4.2 s instead of 0.32 s on a 283-token input, and 35.4 s instead of 2.45 s
 on a 5,313-token one. `TENSORFOLD_DECISION_SHARE` sets that balance (see
 [docs/decision-api.md](docs/decision-api.md#under-load)).
 
