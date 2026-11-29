@@ -288,7 +288,7 @@ MiaAI-Lab's settings (window, sampling, vision, video, PDF, KV format) are in [R
 ## Patches
 
 `scripts/prepare.sh` applies these on top of TensorFold v1.2.7 (`93a2e93e`). If you'd rather read them as commits,
-they're on [tensorfold-gl](https://github.com/Loke-60000/tensorfold-gl/tree/ablation-127), branch `ablation-127`.
+they're on [Lokinfer](https://github.com/Loke-60000/lokinfer/tree/main-gl), the engine fork, branch `main-gl`.
 
 | Patch | What it does | By |
 | --- | --- | --- |
