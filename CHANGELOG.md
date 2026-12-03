@@ -5,7 +5,7 @@ Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:
 
 ## Unreleased
 
-**2026-12-03: ultrafast ids and a draft guide for long contexts (`0029`, `0030`).** From Alexander Wennerstrøm's
+**2026-12-03: ultrafast ids and the distilled draft head (`0029`, `0030`, `MTP_DISTILLED`).** From Alexander Wennerstrøm's
 [MiaAI-Lab#96](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/96), ported to v1.3.7. All
 off by default, and not yet measured on a Spark:
 - `0030`: `TENSORFOLD_ULTRAFAST_IDS=<id>=<base>` serves a second id for a model or an identity that is faster and not
@@ -14,6 +14,8 @@ off by default, and not yet measured on a Spark:
   ultrafast streams run beside them, and an ultrafast request's cached states are kept apart. On an RTX 3090, the
   expert set kernel gives the exact rows' bits back unchanged and the same bytes on every run.
 - `0029`: `TF_FLASHNEXT_MTP_QSA_GUIDE=1`, drafts past 64K tokens read the key blocks the model's layer 43 picked.
+- `MTP_DISTILLED=1`: prestonlogan's distilled MTP draft head in place of NVIDIA's (~1.2 GB, pinned and SHA-256 checked).
+  Drafts are checked, so replies are the same.
 
 **2026-11-29: write-behind, compression, turns and an exact prefill tile (`0021` to `0028`).** All new settings are off by
 default; replies are the same with each of them on. Measured on one DGX Spark:

@@ -82,12 +82,14 @@ license files from the pinned checkout.
   - `0026-preempt-turns`: `TENSORFOLD_PREEMPT_TURN` and `TENSORFOLD_PREEMPT_DAILY_GIB`, decoding requests taking turns on the disk tier.
   - `0027-prompt-mx-exact`: `TF_FLASHNEXT_PROMPT_MX_EXACT`, an exact-order MXFP8 prefill tile.
   - `0028-portable-clock-lease-order`: pages of a finished request given back in constant time each, a portable clock, test fixes.
-- **Patches `0029` and `0030`** come from Alexander Wennerstrøm ([AlexanderYW](https://github.com/AlexanderYW))'s
+- **Patches `0029` and `0030`, and `scripts/mtp_view.py`** come from Alexander Wennerstrøm ([AlexanderYW](https://github.com/AlexanderYW))'s
   [MiaAI-Lab#96](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/96) (its patches 0009 to 0011 and its
   `--fast`/`--ultrafast` profiles, after prestonlogan's Hibana Ultrafast recipe), ported to v1.3.7 by Loke-60000:
   - `0029-mtp-qsa-guide`: `TF_FLASHNEXT_MTP_QSA_GUIDE`, Alexander Wennerstrøm's, with test and documentation fixes.
   - `0030-ultrafast-ids`: `TENSORFOLD_ULTRAFAST_IDS`. The expert budget kernel and relaxed acceptance are Alexander Wennerstrøm's; Loke-60000
     made them per request (a row mask, fixed-point scores, per-stream drafting, model ids and cache keys).
+  - `scripts/mtp_view.py`: Alexander Wennerstrøm's. The draft head it converts is prestonlogan's
+    [Qwen3.8-Flash-Next-MTP-Draft-Head](https://huggingface.co/prestonlogan/Qwen3.8-Flash-Next-MTP-Draft-Head), under the Qwen Community License 1.0.
 - **The v1.1.4 series** (patches 0001 to 0017 on TensorFold v1.1.4, written by MiaAI-Lab, retired with the move to v1.2.7): v1.2.7 carries most of
   what 0004 and 0006 to 0017 did in TensorFold's own code, written by Ash Hart and the TensorFold contributors; TensorFold's K32 prompt expert staging
   is adapted from patch 0014 (credited in TensorFold's `THIRD_PARTY_NOTICES.md`). The series as it was: the prompt expert tile (0004), prefill kernels

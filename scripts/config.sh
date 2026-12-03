@@ -63,6 +63,22 @@ if [[ "$ABLIT" != 0 ]]; then
   [[ "$ABLIT" == 1 ]] && QUANT_LABEL+=" + Keys house-qsa ablit"
 fi
 
+# MTP_DISTILLED=1 drafts with prestonlogan's distilled MTP head (Qwen Community License 1.0, the model's own license): its body
+# and its 512 experts, trained for acceptance and stored in Hibana's 3-bit format, replace the checkpoint's MTP head.
+# scripts/mtp_view.py repacks the experts to NVFP4 into a sidecar and builds a folder that links the rest of the checkpoint
+# (with ABLIT=1, of the ABLIT=1 folder). Drafts are checked, so replies are the same; only the drafts kept change. ~1.2 GB.
+MTP_DISTILLED="${MTP_DISTILLED:-0}"
+[[ "$MTP_DISTILLED" =~ ^[01]$ ]] || { echo "MTP_DISTILLED must be 0 or 1, not $MTP_DISTILLED" >&2; exit 1; }
+MTP_HEAD_ID=prestonlogan/Qwen3.8-Flash-Next-MTP-Draft-Head
+MTP_HEAD_REVISION=cd86f87746e3bd7a44404a5e12e541646cff82c5
+MTP_HEAD_FILES="mtp-t35-overlap-body.pt:964a0756170bd3c7ef8b7b785d761b8dbe0706939ed4ff3d7286108d9dcde0f6 mtp-t35-overlap-w3exp.pt:b2db323c741517b3d4d244801c20af4a90cd909a09d72d3d550e4b34d5396c50"
+if [[ "$MTP_DISTILLED" == 1 ]]; then
+  if [[ "$CHECKPOINT" != nvfp4 || "$_pin" != 1 || "$MODEL_REVISION" != "$ABLIT_STOCK_REVISION" ]]; then
+    echo "MTP_DISTILLED=1 fits nvidia/Qwen3.8-Flash-Next-FP4-Local @ ${ABLIT_STOCK_REVISION:0:8} only (CHECKPOINT=nvfp4, no MODEL_ID or MODEL_REVISION of your own)" >&2
+    exit 1
+  fi
+  QUANT_LABEL+=" + distilled MTP"
+fi
 unset _pin
 
 # The engine: TensorFold's Zig engine (tensorfold-native), built from TF_REPO at TF_REF (the v1.3.7 release) with patches/*.patch
@@ -292,9 +308,14 @@ snapshot_rev() {
 # The folder under HF_CACHE that holds the checkpoint the engine reads: the snapshot, or with ABLIT=1 the view scripts/ablit_view.py builds
 # (the snapshot's files linked, plus the overlay's sidecar). It stays under HF_CACHE because that is all the container mounts.
 ABLIT_VIEW_SUB="tensorfold-qwen38/ablit-${MODEL_REVISION:0:8}-${ABLIT_REVISION:0:8}"
+# MTP_DISTILLED=1: the NVFP4 sidecar mtp_view.py makes, and the folder with it (over the ABLIT=1 folder with ABLIT=1)
+MTP_SIDECAR_SUB="tensorfold-qwen38/mtp-${MTP_HEAD_REVISION:0:8}/mtp-distilled-nvfp4.safetensors"
+MTP_VIEW_SUB="tensorfold-qwen38/mtp-${MODEL_REVISION:0:8}-${MTP_HEAD_REVISION:0:8}"
+[[ "$ABLIT" != 1 ]] || MTP_VIEW_SUB+="-ablit-${ABLIT_REVISION:0:8}"
 ablit_cache_dir() { echo "$HF_CACHE/hub/models--${ABLIT_ID//\//--}"; }
 model_sub() {
-  if [[ "$ABLIT" == 1 ]]; then echo "$ABLIT_VIEW_SUB"
+  if [[ "$MTP_DISTILLED" == 1 ]]; then echo "$MTP_VIEW_SUB"
+  elif [[ "$ABLIT" == 1 ]]; then echo "$ABLIT_VIEW_SUB"
   else echo "hub/models--${MODEL_ID//\//--}/snapshots/$(snapshot_rev)"; fi
 }
 
@@ -341,6 +362,7 @@ prepared_state() {
   label=$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || echo missing)
   rev=$(snapshot_rev)
   [[ "$ABLIT" != 1 ]] || extra=" ablit=$ABLIT_ID@$ABLIT_REVISION"
+  [[ "$MTP_DISTILLED" != 1 ]] || extra+=" mtp=$MTP_HEAD_ID@$MTP_HEAD_REVISION"
   hf=$(hf_identities | tr '\n' ' '); [[ -z "$hf" ]] || extra+=" identities=${hf% }"
   echo "model=$MODEL_ID@$rev image=$label patches=$hash$extra"
 }

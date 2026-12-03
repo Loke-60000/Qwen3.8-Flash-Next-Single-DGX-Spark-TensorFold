@@ -348,10 +348,12 @@ patches to it are under TensorFold's licenses.
   ([Loke-60000/Qwen3.8-Flash-Next-FP4-Local-house-qsa-directions](https://huggingface.co/Loke-60000/Qwen3.8-Flash-Next-FP4-Local-house-qsa-directions)).
 - **Model:** [Qwen3.8 Flash Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) by the Qwen team (Alibaba).
 - **Checkpoint:** NVIDIA's [FP4 QAD export](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) (Model Optimizer).
-- **Fast and ultrafast serving (patches `0029`, `0030`):** Alexander Wennerstrøm
+- **Fast and ultrafast serving (patches `0029`, `0030`, `MTP_DISTILLED`):** Alexander Wennerstrøm
   ([AlexanderYW](https://github.com/AlexanderYW)), from his
   [pull request to MiaAI-Lab's recipe](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/96),
-  after Hibana's Ultrafast recipe. `0030` makes the expert budget and relaxed acceptance per request.
+  after Hibana's Ultrafast recipe. `0030` makes the expert budget and relaxed acceptance per request. The distilled
+  draft head is [prestonlogan](https://huggingface.co/prestonlogan)'s
+  ([Qwen3.8-Flash-Next-MTP-Draft-Head](https://huggingface.co/prestonlogan/Qwen3.8-Flash-Next-MTP-Draft-Head)).
 - **Lab patches `0006` to `0028`, benchmarks and this README:** Loke-60000.
 - **Card photos:** public domain, from NASA (Apollo 8, Apollo 17, the International Space Station, the Solar Dynamics
   Observatory, Armstrong Flight Research Center, and Cassini with JPL-Caltech and the Space Science Institute) and NOAA,

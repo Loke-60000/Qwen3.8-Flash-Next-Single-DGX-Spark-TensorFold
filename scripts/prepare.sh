@@ -8,7 +8,8 @@
 #   3. the checkpoint in the Hugging Face cache (~96 GiB for the NVIDIA FP4 default, ~122 GiB for CHECKPOINT=int4), at its pinned revision
 #   4. verify it: every shard its index names is there, and it is a checkpoint format this engine serves (ModelOpt NVFP4 or GPTQ int4)
 #   5. ABLIT=1 only: the Keys overlay's sidecar (~190 MB, gated) and the checkpoint folder with it grafted in (scripts/ablit_view.py)
-#   6. hf: identities in TENSORFOLD_IDENTITIES (ABLIT=2 sets one): their directions files (KB, gated or not)
+#   6. MTP_DISTILLED=1 only: the distilled MTP head (~1.2 GB, SHA-256 checked) and the checkpoint folder with it in (scripts/mtp_view.py)
+#   7. hf: identities in TENSORFOLD_IDENTITIES (ABLIT=2 sets one): their directions files (KB, gated or not)
 # ./start.sh runs this by itself when needed. Safe to re-run: every step skips work that is already done.
 # Pass --rebuild to rebuild the image from scratch.
 set -euo pipefail
@@ -179,6 +180,30 @@ if [[ "$ABLIT" == 1 ]]; then
   python3 -I scripts/ablit_view.py "$snap" "$side_snap/$ABLIT_SIDECAR" "$HF_CACHE/$ABLIT_VIEW_SUB" || die "could not build the ABLIT=1 checkpoint folder"
   info=$(python3 -I -c "$CHECK_PY" "$HF_CACHE/$ABLIT_VIEW_SUB" 2>&1) || die "the checkpoint at $HF_CACHE/$ABLIT_VIEW_SUB is not ready: $info"
   log "ABLIT=1 checkpoint OK ($ABLIT_VIEW_SUB): $info"
+fi
+
+if [[ "$MTP_DISTILLED" == 1 ]]; then
+  head_snap="hub/models--${MTP_HEAD_ID//\//--}/snapshots/$MTP_HEAD_REVISION"
+  head_args=()
+  for entry in $MTP_HEAD_FILES; do
+    file=${entry%%:*}; want=${entry#*:}
+    if [[ ! -s "$HF_CACHE/$head_snap/$file" ]]; then
+      log "Downloading $file from $MTP_HEAD_ID @ ${MTP_HEAD_REVISION:0:8}"
+      download "$MTP_HEAD_ID" "$MTP_HEAD_REVISION" "$file" || die "$MTP_HEAD_ID: the download of $file failed"
+    fi
+    got=$(sha256sum < "$HF_CACHE/$head_snap/$file" | cut -d' ' -f1)
+    [[ "$got" == "$want" ]] || die "$MTP_HEAD_ID: $file has SHA-256 $got, not $want; delete it from $HF_CACHE/$head_snap and run again"
+    head_args+=("/hf/$head_snap/$file")
+  done
+  base_sub="hub/models--${MODEL_ID//\//--}/snapshots/$rev"
+  [[ "$ABLIT" != 1 ]] || base_sub="$ABLIT_VIEW_SUB"
+  log "Building the checkpoint folder with the distilled MTP head ($MTP_VIEW_SUB)"
+  # the image has torch; the .pt files load with weights_only=True, and the container has no network
+  docker run --rm --user "$(id -u):$(id -g)" --network none -v "$HF_CACHE":/hf -v "$PWD/scripts":/scripts:ro \
+    --entrypoint python3 "$IMAGE" -I /scripts/mtp_view.py "/hf/$base_sub" "${head_args[@]}" "/hf/$MTP_SIDECAR_SUB" "/hf/$MTP_VIEW_SUB" ||
+    die "could not build the MTP_DISTILLED=1 checkpoint folder"
+  info=$(python3 -I -c "$CHECK_PY" "$HF_CACHE/$MTP_VIEW_SUB" 2>&1) || die "the checkpoint at $HF_CACHE/$MTP_VIEW_SUB is not ready: $info"
+  log "MTP_DISTILLED=1 checkpoint OK ($MTP_VIEW_SUB): $info"
 fi
 
 while read -r repo rev path; do
