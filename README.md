@@ -50,9 +50,9 @@ reasoning prose. Total is the sum of the requests' decode speeds.
 
 ### Ultrafast ids
 
-`TENSORFOLD_ULTRAFAST_IDS` gives a model or an identity a second id that decodes faster and is not exact (patch `0030`).
-Its verify rows share a set of 18 experts, a draft close to the best is kept, and its chains run 8 deep. Requests that
-name the exact ids keep their replies token for token, also while ultrafast requests run beside them.
+`TENSORFOLD_ULTRAFAST_IDS` gives a model or an identity a second id that decodes about a third faster on one request
+(patch `0030`). Requests that name the exact ids keep their replies token for token, also while ultrafast requests run
+beside them.
 
 ![Ultrafast ids against exact ones. Prose at 421 tok/s total with 15 requests at once against 406. One request writes code at 104 tok/s against 77, English prose at 71 against 52 and French prose at 55 against 44](docs/images/A-flash-ultrafast-v53.jpg)
 
@@ -70,6 +70,11 @@ name the exact ids keep their replies token for token, also while ultrafast requ
 | Code after 209K tokens of context | 78.5 | 100.6 | +28% |
 
 </details>
+
+Ultrafast is faster because it's allowed to be less exact. Its replies can differ slightly from the model's own and
+can change when other requests run at the same time, and the gain drops to 4% with 15 requests at once. Answer quality
+hasn't been measured on a benchmark yet. [docs/ultrafast.md](docs/ultrafast.md) explains how it works, what it costs
+and how to tune it.
 
 How fast one request decodes depends on the task, because MTP drafting helps most when the model's next tokens are
 easy to guess.
