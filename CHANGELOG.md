@@ -26,6 +26,10 @@ German draft list), decode tok/s at 512 tokens, the median of three:
   `prepare.sh` converted it in 40 s). Drafts are checked, so the exact ids' replies stayed the same, with the guide on as well.
 - `0029`: `TF_FLASHNEXT_MTP_QSA_GUIDE=1`, drafts past 64K tokens read the key blocks the model's layer 43 picked. An
   80K-token needle was found with it on, exact and ultrafast.
+- The README's speed cards and tables were measured again on this build with `MTP_DISTILLED=1` and the guide on, and a
+  new card puts the ultrafast ids beside the exact ones: prose at 15 requests at once gives 406.3 tok/s total exact and
+  421.4 ultrafast, and one request writes code at 77.4 tok/s exact and 104.4 ultrafast. The next-turn card keeps the
+  run of 2026-11-29, which read its state back from disk.
 
 **2026-11-29: write-behind, compression, turns and an exact prefill tile (`0021` to `0028`).** All new settings are off by
 default; replies are the same with each of them on. Measured on one DGX Spark:

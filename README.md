@@ -1,17 +1,19 @@
 <p align="center">
-  <img src="docs/images/A-flash-header-v52.jpg" alt="Qwen3.8 Flash Next NVFP4 on one DGX Spark. 84 tok/s on one coding request. Prose at 100, 177.1, 289 and 395.3 tok/s total with 2, 4, 8 and 15 requests at once" width="100%">
+  <img src="docs/images/A-flash-header-v53.jpg" alt="Qwen3.8 Flash Next NVFP4 on one DGX Spark. 81 tok/s on one coding request. Prose at 103.8, 184.4, 303.5 and 406.3 tok/s total with 2, 4, 8 and 15 requests at once" width="100%">
 </p>
 
 # Qwen3.8 Flash Next on one DGX Spark
 
 This recipe serves Qwen3.8 Flash Next on a single DGX Spark with TensorFold's Zig engine, through an OpenAI-compatible
-API on port 8888. One server holds one copy of NVIDIA's FP4 checkpoint and answers three kinds of model id:
+API on port 8888. One server holds one copy of NVIDIA's FP4 checkpoint and answers four kinds of model id:
 
 - **The stock model** (`Qwen3.8-Flash-Next` by default) for chat, tool calls, reasoning, and image, video and PDF input.
 - **Abliterated variants**, picked per request by model name (`Qwen3.8-Flash-Next-abliterated` with `ABLIT=2`),
   without a second copy of the weights.
 - **Decision ids** (`Qwen3.8-Flash-Next-decision`, ...) that answer choice, score and yes/no questions from the model's
   own probabilities, without generating text.
+- **Ultrafast ids** (`Qwen3.8-Flash-Next-ultrafast`, ...) that answer as their base model, faster, with replies that can
+  differ slightly from the exact ones.
 
 This branch, `main-gl`, is a fork of [MiaAI-Lab's recipe](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold).
 It adds per-request abliteration, long-conversation caching, a disk tier for prompt states, faster French and German
@@ -22,9 +24,11 @@ token. An abliterated id only changes its own requests. MiaAI-Lab's README, with
 ## Speed
 
 All numbers come from one DGX Spark (GB10, 128 GB) running this branch with up to 15 requests at once. The KV cache
-holds keys in fp8 and values in NVFP4, the server drafts with MTP, and replies are greedy.
+holds keys in fp8 and values in NVFP4, the server drafts with MTP using the distilled draft head (`MTP_DISTILLED=1`)
+and the long-context draft guide (`TF_FLASHNEXT_MTP_QSA_GUIDE=1`), and replies are greedy. Both are off by default;
+they change which drafts are kept, never the replies.
 
-![Speed by requests at once. Total tok/s, tok/s per request and time to first token, for prose and code, from 1 to 15 requests](docs/images/A-flash-concurrency-v52.jpg)
+![Speed by requests at once. Total tok/s, tok/s per request and time to first token, for prose and code, from 1 to 15 requests](docs/images/A-flash-concurrency-v53.jpg)
 
 <details>
 <summary>Exact numbers</summary>
@@ -34,20 +38,43 @@ reasoning prose. Total is the sum of the requests' decode speeds.
 
 | Requests at once | Prose, total tok/s | Prose, each request | Prose, first token | Code, total tok/s | Code, each request | Code, first token |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 51.2 | 51.2 | 58 ms | 47.9 | 47.9 | 55 ms |
-| 2 | 100.0 | 50.0 | 88 ms | 90.3 | 45.1 | 85 ms |
-| 4 | 177.1 | 44.3 | 147 ms | 162.4 | 40.6 | 147 ms |
-| 5 | 209.2 | 41.8 | 178 ms | 189.3 | 37.9 | 175 ms |
-| 8 | 289.0 | 36.1 | 270 ms | 264.7 | 33.1 | 264 ms |
-| 12 | 335.9 | 28.0 | 390 ms | 313.5 | 26.1 | 382 ms |
-| 15 | 395.3 | 26.4 | 479 ms | 358.5 | 23.9 | 470 ms |
+| 1 | 57.2 | 57.2 | 58 ms | 48.2 | 48.2 | 58 ms |
+| 2 | 103.8 | 51.9 | 89 ms | 90.5 | 45.3 | 87 ms |
+| 4 | 184.4 | 46.1 | 149 ms | 163.1 | 40.8 | 147 ms |
+| 5 | 218.1 | 43.6 | 179 ms | 192.6 | 38.5 | 176 ms |
+| 8 | 303.5 | 37.9 | 271 ms | 269.3 | 33.7 | 266 ms |
+| 12 | 365.1 | 30.4 | 392 ms | 312.8 | 26.1 | 387 ms |
+| 15 | 406.3 | 27.1 | 482 ms | 373.0 | 24.9 | 473 ms |
+
+</details>
+
+### Ultrafast ids
+
+`TENSORFOLD_ULTRAFAST_IDS` gives a model or an identity a second id that decodes faster and is not exact (patch `0030`).
+Its verify rows share a set of 18 experts, a draft close to the best is kept, and its chains run 8 deep. Requests that
+name the exact ids keep their replies token for token, also while ultrafast requests run beside them.
+
+![Ultrafast ids against exact ones. Prose at 421 tok/s total with 15 requests at once against 406. One request writes code at 104 tok/s against 77, English prose at 71 against 52 and French prose at 55 against 44](docs/images/A-flash-ultrafast-v53.jpg)
+
+<details>
+<summary>Exact numbers</summary>
+
+| Workload | Exact tok/s | Ultrafast tok/s | Ultrafast gain |
+| --- | ---: | ---: | ---: |
+| Prose, one request (thinking on) | 57.2 | 76.7 | +34% |
+| Prose, 15 requests at once, total | 406.3 | 421.4 | +4% |
+| Write code, one request | 77.4 | 104.4 | +35% |
+| English prose, one request | 51.5 | 70.6 | +37% |
+| French prose, one request | 43.5 | 55.1 | +27% |
+| Edit a 76-line file, one request | 246.3 | 305.4 | +24% |
+| Code after 209K tokens of context | 78.5 | 100.6 | +28% |
 
 </details>
 
 How fast one request decodes depends on the task, because MTP drafting helps most when the model's next tokens are
 easy to guess.
 
-![Decode speed by task, one request. Edit code 236-240 tok/s, write code 76.1, English prose 47.9, French prose 43.6](docs/images/A-flash-tasks-v52.jpg)
+![Decode speed by task, one request. Edit code 244-248 tok/s, write code 77.4, English prose 51.5, French prose 43.5](docs/images/A-flash-tasks-v53.jpg)
 
 <details>
 <summary>Exact numbers</summary>
@@ -57,55 +84,55 @@ section below.
 
 | Task | Decode tok/s | Drafts kept |
 | --- | ---: | ---: |
-| Edit code | 236-240 | 92% |
-| Write code | 76.1 | 73% |
-| English prose | 47.9 | 50% |
-| French prose | 43.6 | 52% |
-| German prose | 44.7 | 51% |
+| Edit code | 244-248 | 96% |
+| Write code | 77.4 | 77% |
+| English prose | 51.5 | 60% |
+| French prose | 43.5 | 56% |
+| German prose | 45.2 | 55% |
 
 </details>
 
 Editing code is the fastest case. The reply copies most of the file from the prompt, so the engine drafts those tokens
 straight from it and keeps nearly every draft.
 
-![Decode speed when editing code. A 396-line file at 277.4 tok/s, a 76-line file at 236-240 tok/s, new code at 84-85 tok/s](docs/images/A-flash-edit-v52.jpg)
+![Decode speed when editing code. A 396-line file at 276.5 tok/s, a 76-line file at 244-248 tok/s, new code at 83 tok/s](docs/images/A-flash-edit-v53.jpg)
 
 <details>
 <summary>Exact numbers</summary>
 
 | Task | Prompt tokens | Output tokens | Decode tok/s | Drafts kept |
 | --- | ---: | ---: | ---: | ---: |
-| Rename a function in a 396-line file, whole file out | 4,587 | 1,500 | 277.4 | 99.9% |
-| Rename a function in a 76-line file, whole file out | 1,161 | 1,125 | 236-240 | 92.4% |
-| Write an LRU cache class with tests | 46 | 494 | 84-85 | 72.2% |
+| Rename a function in a 396-line file, whole file out | 4,587 | 1,500 | 276.5 | 100.0% |
+| Rename a function in a 76-line file, whole file out | 1,161 | 1,125 | 244-248 | 95.7% |
+| Write an LRU cache class with tests | 46 | 494 | 83 | 72.3% |
 
 </details>
 
 ## Long prompts and conversations
 
-The window is 262,144 tokens. Prefill runs at 2,274 to 2,465 tok/s at any length, and decode loses 13% between an
+The window is 262,144 tokens. Prefill runs at 2,274 to 2,464 tok/s at any length, and decode loses 3% between an
 empty context and 209K tokens.
 
-![Speed with long prompts. Prefill 2,274 tok/s at 126K tokens. Decode 84 tok/s at no context, down to 73.3 at 209K](docs/images/A-flash-long-context-v52.jpg)
+![Speed with long prompts. Prefill 2,274 tok/s at 126K tokens. Decode 80.8 tok/s at no context, down to 78.5 at 209K](docs/images/A-flash-long-context-v53.jpg)
 
 <details>
 <summary>Exact numbers</summary>
 
 | Prompt tokens | Prefill seconds | Prefill tok/s |
 | ---: | ---: | ---: |
-| 4,002 | 1.69 | 2,401 |
-| 7,912 | 3.22 | 2,465 |
-| 15,794 | 6.48 | 2,442 |
-| 31,502 | 13.05 | 2,421 |
-| 62,908 | 26.44 | 2,383 |
-| 125,740 | 55.36 | 2,274 |
+| 3,999 | 1.68 | 2,388 |
+| 7,919 | 3.22 | 2,464 |
+| 15,785 | 6.49 | 2,435 |
+| 31,478 | 13.00 | 2,428 |
+| 62,928 | 26.53 | 2,376 |
+| 125,689 | 55.36 | 2,274 |
 
 | Context tokens | Decode tok/s | Time to first token (cold) |
 | ---: | ---: | ---: |
-| 46 | 84.0 | 0.15 s |
-| 30,544 | 76.4 | 12.48 s |
-| 100,924 | 77.9 | 43.98 s |
-| 208,576 | 73.3 | 98.81 s |
+| 46 | 80.8 | 0.15 s |
+| 30,544 | 80.3 | 12.52 s |
+| 100,924 | 85.2 | 44.09 s |
+| 208,576 | 78.5 | 98.95 s |
 
 </details>
 
@@ -136,7 +163,7 @@ SPILL_DAILY_GIB=24              # the most it writes in a day (the default)
 A 100K-token state takes about 1.6 GiB on disk. `TENSORFOLD_ROWS_RETURNING=1` (patch `0018`) keeps the daily budget for
 the conversations that come back. Without it, every evicted state of 16K tokens or more is written.
 
-![Time to first token, cold and cached. A 182K-token conversation takes 86.96 s cold and 0.21 s with 182K tokens cached. A 46K-token conversation takes 19.73 s cold and 0.43 s read back from disk](docs/images/A-flash-next-turn-v52.jpg)
+![Time to first token, cold and cached. A 182K-token conversation takes 86.96 s cold and 0.21 s with 182K tokens cached. A 46K-token conversation takes 19.73 s cold and 0.43 s read back from disk](docs/images/A-flash-next-turn-v53.jpg)
 
 <details>
 <summary>Exact numbers</summary>
@@ -151,13 +178,15 @@ the conversations that come back. Without it, every evicted state of 16K tokens 
 These numbers use the default settings, `TF_KV_SHARE=12` with `PROMPT_CACHE_GIB=4` and `SPILL_GIB=64`. Two 115K-token
 prompts pushed the 46K conversation out of memory before it came back, and its reply matched the cold one. Writing an
 evicted 115K-token state to disk can add 1 to 3 s to the turn that pushes it out.
+evicted 115K-token state to disk can add 1 to 3 s to the turn that pushes it out.
+evicted 115K-token state to disk can add 1 to 3 s to the turn that pushes it out.
 
 </details>
 
 Sub-agents that start together with one system prompt share it the same way. The first agent prefills it, and the
 others wait for its pages instead of prefilling their own copy.
 
-![Sub-agents sharing one system prompt. 14 agents with the same 12K-token system prompt all reply in 15.1 s with shared pages and 81.3 s without, and the server prefills 12K tokens instead of 165K](docs/images/A-flash-swarm-v52.jpg)
+![Sub-agents sharing one system prompt. 14 agents with the same 12K-token system prompt all reply in 14.7 s with shared pages and 81.3 s without, and the server prefills 12K tokens instead of 165K](docs/images/A-flash-swarm-v53.jpg)
 
 <details>
 <summary>Exact numbers</summary>
@@ -168,10 +197,10 @@ others wait for its pages instead of prefilling their own copy.
 | 4 | no | 23.4 s | 13.51 s | 20.66 s | 47,239 |
 | 8 | no | 46.0 s | 32.26 s | 41.51 s | 94,569 |
 | 14 | no | 81.3 s | 47.46 s | 78.21 s | 165,289 |
-| 1 | yes | 6.3 s | 4.92 s | 4.92 s | 11,816 |
-| 4 | yes | 8.9 s | 5.16 s | 5.48 s | 11,999 |
-| 8 | yes | 11.1 s | 5.54 s | 6.43 s | 12,073 |
-| 14 | yes | 15.1 s | 6.19 s | 8.19 s | 12,229 |
+| 1 | yes | 6.2 s | 4.91 s | 4.91 s | 11,816 |
+| 4 | yes | 8.7 s | 5.18 s | 5.51 s | 11,999 |
+| 8 | yes | 10.9 s | 5.57 s | 6.48 s | 12,073 |
+| 14 | yes | 14.7 s | 6.22 s | 8.19 s | 12,229 |
 
 Each agent sends the same 11.8K-token system prompt and its own question and writes up to 128 tokens, with thinking off
 and greedy decoding (`tools/swarm_bench.py`). "No" is `TF_KV_SHARE=0`. Both settings give the same 27 replies. The rows
@@ -206,9 +235,9 @@ A decision id answers choice, score and yes/no questions about an input without 
 probability of each option's label after one pass over the prompt. The questions in one request share that one read of
 the input, so each extra question costs only its own few tokens.
 
-![Decision API. 0.20 s for a yes/no answer on a 23-token input and 0.70 s on a 1,262-token input. 26 options cost about the same as 2. Decode keeps 92% of its speed while decisions run beside it](docs/images/A-flash-decision-api-v52.jpg)
+![Decision API. 0.20 s for a yes/no answer on a 23-token input and 0.69 s on a 1,262-token input. 26 options cost about the same as 2. Decode keeps 93% of its speed while decisions run beside it](docs/images/A-flash-decision-api-v53.jpg)
 
-![Decisions without generating text. Seconds to answer by number of questions on one input. A 1,262-token input goes from 0.70 s for 1 question to 2.17 s for 16](docs/images/A-flash-decisions-v52.jpg)
+![Decisions without generating text. Seconds to answer by number of questions on one input. A 1,262-token input goes from 0.69 s for 1 question to 2.18 s for 16](docs/images/A-flash-decisions-v53.jpg)
 
 <details>
 <summary>Exact numbers</summary>
@@ -218,17 +247,17 @@ alone.
 
 | Input tokens | 1 question | 2 | 4 | 8 | 16 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 23 | 0.20 s | 0.32 s | 0.51 s | 0.88 s | 1.65 s |
-| 283 | 0.32 s | 0.45 s | 0.65 s | 1.03 s | 1.80 s |
-| 1,262 | 0.70 s | 0.82 s | 1.01 s | 1.40 s | 2.17 s |
-| 5,313 | 2.45 s | 2.59 s | 2.78 s | 3.18 s | 3.95 s |
+| 23 | 0.20 s | 0.32 s | 0.51 s | 0.89 s | 1.65 s |
+| 283 | 0.32 s | 0.46 s | 0.65 s | 1.03 s | 1.81 s |
+| 1,262 | 0.69 s | 0.82 s | 1.01 s | 1.40 s | 2.18 s |
+| 5,313 | 2.46 s | 2.62 s | 2.78 s | 3.17 s | 3.96 s |
 
 | Options in one choice question (1,262-token input) | 2 | 3 | 5 | 10 | 26 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Seconds | 0.70 | 0.70 | 0.71 | 0.71 | 0.75 |
 
-A request that decodes 78.9 tok/s alone keeps 72.8 tok/s while decisions arrive back to back beside it, but the decisions
-wait longer. A 1-question decision then takes 4.2 s instead of 0.32 s on a 283-token input, and 35.4 s instead of 2.45 s
+A request that decodes 72.1 tok/s alone keeps 67.4 tok/s while decisions arrive back to back beside it, but the decisions
+wait longer. A 1-question decision then takes 4.4 s instead of 0.33 s on a 283-token input, and 35.8 s instead of 2.45 s
 on a 5,313-token one. `TENSORFOLD_DECISION_SHARE` sets that balance (see
 [docs/decision-api.md](docs/decision-api.md#under-load)).
 
@@ -356,8 +385,8 @@ patches to it are under TensorFold's licenses.
   ([Qwen3.8-Flash-Next-MTP-Draft-Head](https://huggingface.co/prestonlogan/Qwen3.8-Flash-Next-MTP-Draft-Head)).
 - **Lab patches `0006` to `0028`, benchmarks and this README:** Loke-60000.
 - **Card photos:** public domain, from NASA (Apollo 8, Apollo 17, the International Space Station, the Solar Dynamics
-  Observatory, Armstrong Flight Research Center, and Cassini with JPL-Caltech and the Space Science Institute) and NOAA,
-  through Wikimedia Commons.
+  Observatory, Armstrong Flight Research Center, Kennedy Space Center, and Cassini with JPL-Caltech and the Space
+  Science Institute) and NOAA, through Wikimedia Commons.
 - **Card typeface:** [IBM Plex Sans](https://github.com/IBM/plex), SIL Open Font License.
 - **DGX Spark drawing on the cards:** by Loke-60000, not published separately. NVIDIA, DGX Spark and Qwen are trademarks of
   their owners.
