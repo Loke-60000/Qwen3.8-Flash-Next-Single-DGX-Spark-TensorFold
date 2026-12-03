@@ -7,15 +7,25 @@ Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:
 
 **2026-12-03: ultrafast ids and the distilled draft head (`0029`, `0030`, `MTP_DISTILLED`).** From Alexander Wennerstrøm's
 [MiaAI-Lab#96](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/96), ported to v1.3.7. All
-off by default, and not yet measured on a Spark:
+off by default. Measured on one DGX Spark with the lab's settings (15 lanes, fp8 keys and NVFP4 values, the French and
+German draft list), decode tok/s at 512 tokens, the median of three:
 - `0030`: `TENSORFOLD_ULTRAFAST_IDS=<id>=<base>` serves a second id for a model or an identity that is faster and not
   exact. Its verify rows share a set of 18 experts, a draft close to the best is kept, and its chains run 8 deep. The
-  PR turned these on for the whole server; here they apply per request, so the exact ids keep their bits while
-  ultrafast streams run beside them, and an ultrafast request's cached states are kept apart. On an RTX 3090, the
-  expert set kernel gives the exact rows' bits back unchanged and the same bytes on every run.
-- `0029`: `TF_FLASHNEXT_MTP_QSA_GUIDE=1`, drafts past 64K tokens read the key blocks the model's layer 43 picked.
-- `MTP_DISTILLED=1`: prestonlogan's distilled MTP draft head in place of NVIDIA's (~1.2 GB, pinned and SHA-256 checked).
-  Drafts are checked, so replies are the same.
+  PR turned these on for the whole server; here they apply per request. The stock id and an abliterated identity gave
+  the same 6 replies as the build before, alone and in two rounds of all 6 at once beside three ultrafast streams, and the swarm
+  comparison stayed 27 of 27 identical. Ultrafast replies were the same on every run and passed `toolcheck.py` 3/3.
+
+  | id | code | prose | French | 4 streams, total |
+  | --- | ---: | ---: | ---: | ---: |
+  | exact | 82.4 | 42.0 | 45.4 | 123.6 |
+  | ultrafast | 113.4 | 55.5 | 56.9 | 146.0 |
+  | exact, `MTP_DISTILLED=1` and the guide | 82.4 | 46.1 | 47.9 | 133.8 |
+  | ultrafast, `MTP_DISTILLED=1` and the guide | 126.0 | 63.0 | 59.8 | 157.5 |
+
+- `MTP_DISTILLED=1`: prestonlogan's distilled MTP draft head in place of NVIDIA's (~1.2 GB, pinned and SHA-256 checked;
+  `prepare.sh` converted it in 40 s). Drafts are checked, so the exact ids' replies stayed the same, with the guide on as well.
+- `0029`: `TF_FLASHNEXT_MTP_QSA_GUIDE=1`, drafts past 64K tokens read the key blocks the model's layer 43 picked. An
+  80K-token needle was found with it on, exact and ultrafast.
 
 **2026-11-29: write-behind, compression, turns and an exact prefill tile (`0021` to `0028`).** All new settings are off by
 default; replies are the same with each of them on. Measured on one DGX Spark:
