@@ -1,9 +1,19 @@
 # Changelog
 
 Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.3.7-b336654`, built by
-`scripts/prepare.sh` from TensorFold v1.3.7 (`b3366549`) plus `patches/`: MiaAI-Lab's 0002 to 0005 and the lab's 0006 to 0028.
+`scripts/prepare.sh` from TensorFold v1.3.7 (`b3366549`) plus `patches/`: MiaAI-Lab's 0002 to 0005 and the lab's 0006 to 0030.
 
 ## Unreleased
+
+**2026-12-03: ultrafast ids and a draft guide for long contexts (`0029`, `0030`).** From Alexander Wennerstrøm's
+[MiaAI-Lab#96](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/96), ported to v1.3.7. All
+off by default, and not yet measured on a Spark:
+- `0030`: `TENSORFOLD_ULTRAFAST_IDS=<id>=<base>` serves a second id for a model or an identity that is faster and not
+  exact. Its verify rows share a set of 18 experts, a draft close to the best is kept, and its chains run 8 deep. The
+  PR turned these on for the whole server; here they apply per request, so the exact ids keep their bits while
+  ultrafast streams run beside them, and an ultrafast request's cached states are kept apart. On an RTX 3090, the
+  expert set kernel gives the exact rows' bits back unchanged and the same bytes on every run.
+- `0029`: `TF_FLASHNEXT_MTP_QSA_GUIDE=1`, drafts past 64K tokens read the key blocks the model's layer 43 picked.
 
 **2026-11-29: write-behind, compression, turns and an exact prefill tile (`0021` to `0028`).** All new settings are off by
 default; replies are the same with each of them on. Measured on one DGX Spark:

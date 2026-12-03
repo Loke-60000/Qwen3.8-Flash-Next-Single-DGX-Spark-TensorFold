@@ -62,6 +62,7 @@ if [[ "$ABLIT" != 0 ]]; then
   fi
   [[ "$ABLIT" == 1 ]] && QUANT_LABEL+=" + Keys house-qsa ablit"
 fi
+
 unset _pin
 
 # The engine: TensorFold's Zig engine (tensorfold-native), built from TF_REPO at TF_REF (the v1.3.7 release) with patches/*.patch
@@ -196,6 +197,13 @@ DRAFT_VOCAB="${DRAFT_VOCAB:-}"
 # decision feeds at most TENSORFOLD_DECISION_ROWS prompt rows a round (256) so they keep decoding, and a decision prompt
 # past TENSORFOLD_DECISION_MAX_TOKENS (16384) is refused: its cache sits outside the streams' memory plan.
 export TENSORFOLD_DECISION_IDS="${TENSORFOLD_DECISION_IDS:-}"
+# Ultrafast model ids (patch 0030): TENSORFOLD_ULTRAFAST_IDS=Qwen3.8-Flash-Next-ultrafast=Qwen3.8-Flash-Next gives each listed base
+# (SERVED_NAME, an alias or a TENSORFOLD_IDENTITIES id) a second id that answers as the base, faster and not exact: its verify rows
+# share a set of 18 experts, a draft close to the best is kept, and its chains run 8 deep (TF_FLASHNEXT_ULTRAFAST_* tune each).
+# Requests that name any other id keep their exact replies, also while ultrafast streams run beside them.
+export TENSORFOLD_ULTRAFAST_IDS="${TENSORFOLD_ULTRAFAST_IDS:-}"
+# Past TF_FLASHNEXT_MTP_QSA_MIN_CONTEXT tokens (65536), TF_FLASHNEXT_MTP_QSA_GUIDE=1 (patch 0029) lets a draft attend to the key
+# blocks the model's layer 43 picked in the last verify, plus the 64 newest tokens. Drafts only: replies are the same.
 SPILL_DIR="${SPILL_DIR:-$HOME/.cache/tensorfold-qwen38/spilled}"
 SPILL_DAILY_GIB="${SPILL_DAILY_GIB:-24}"
 SPILL_MIN_FREE_GIB="${SPILL_MIN_FREE_GIB:-200}"

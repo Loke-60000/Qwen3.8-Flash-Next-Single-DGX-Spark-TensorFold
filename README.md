@@ -259,7 +259,7 @@ cd Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold
 ./start.sh
 ```
 
-The first run builds the image (TensorFold v1.3.7 plus `patches/0002` to `0028`) and downloads the checkpoint
+The first run builds the image (TensorFold v1.3.7 plus `patches/0002` to `0030`) and downloads the checkpoint
 (about 96 GiB). Later starts only load the weights, and `start.sh` prints `Qwen3.8-Flash-Next is now LIVE! on
 port 8888` once a smoke test passes.
 
@@ -315,6 +315,8 @@ they're on [Lokinfer](https://github.com/Loke-60000/lokinfer/tree/main-gl), the 
 | `0026` | `TENSORFOLD_PREEMPT_TURN`, decoding requests take turns on disk when others wait | Loke-60000 |
 | `0027` | `TF_FLASHNEXT_PROMPT_MX_EXACT`, a faster prefill tile with the exact kernels' bits | Loke-60000 |
 | `0028` | faster page release at the end of long requests, Windows build and test fixes | Loke-60000 |
+| `0029` | `TF_FLASHNEXT_MTP_QSA_GUIDE`, drafts past 64K tokens read the key blocks the model picked | Alexander Wennerstrøm |
+| `0030` | `TENSORFOLD_ULTRAFAST_IDS`, faster ids that are not exact, beside exact requests | Alexander Wennerstrøm, Loke-60000 |
 
 The patches are tested with `tools/exact.py`, `tools/toolcheck.py`, `tools/disk_check.py` and the engine's host tests.
 Drafted replies, concurrent replies and replies resumed from disk all match a plain one-at-a-time reply, and applying
@@ -346,6 +348,10 @@ patches to it are under TensorFold's licenses.
   ([Loke-60000/Qwen3.8-Flash-Next-FP4-Local-house-qsa-directions](https://huggingface.co/Loke-60000/Qwen3.8-Flash-Next-FP4-Local-house-qsa-directions)).
 - **Model:** [Qwen3.8 Flash Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) by the Qwen team (Alibaba).
 - **Checkpoint:** NVIDIA's [FP4 QAD export](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) (Model Optimizer).
+- **Fast and ultrafast serving (patches `0029`, `0030`):** Alexander Wennerstrøm
+  ([AlexanderYW](https://github.com/AlexanderYW)), from his
+  [pull request to MiaAI-Lab's recipe](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/96),
+  after Hibana's Ultrafast recipe. `0030` makes the expert budget and relaxed acceptance per request.
 - **Lab patches `0006` to `0028`, benchmarks and this README:** Loke-60000.
 - **Card photos:** public domain, from NASA (Apollo 8, Apollo 17, the International Space Station, the Solar Dynamics
   Observatory, Armstrong Flight Research Center, and Cassini with JPL-Caltech and the Space Science Institute) and NOAA,
